@@ -1,0 +1,43 @@
+;
+; Full-duplex I2S master for the ECM mic board.
+;
+;   GP9  = FSYNC / LRCK  (to PCM5102A LRCK and, via R11, TLV320ADC5120 FSYNC)
+;   GP10 = BCLK          (to PCM5102A BCK  and, via R10, TLV320ADC5120 BCLK)
+;   GP5  = DIN of PCM5102A (data out)
+;   GP11 = SDOUT of TLV320ADC5120 (data in, via R12)
+;
+; Two state machines share the clocks:
+;   i2s_out : generates BCLK/LRCK by side-set and shifts DAC data out
+;             (2 PIO cycles per bit -> PIO clock = 128 * fs)
+;   i2s_in  : runs at full system clock, follows BCLK/LRCK with WAIT and
+;             samples ADC data on each BCLK rising edge
+;
+; Frame: I2S, 2 x 32-bit slots, MSB first, data changes on BCLK falling edge,
+; LRCK low = left. FIFO word order is L, R, L, R ...
+
+.program i2s_out
+.side_set 2
+                        ; side-set bit0 = LRCK (GP9), bit1 = BCLK (GP10)
+bitloop_r:
+    out pins, 1         side 0b01   ; right channel, BCLK low
+    jmp x-- bitloop_r   side 0b11   ;                BCLK high
+    out pins, 1         side 0b00   ; right LSB, LRCK -> 0 one bit early (I2S)
+public entry_point:
+    set x, 30           side 0b10
+bitloop_l:
+    out pins, 1         side 0b00   ; left channel, BCLK low
+    jmp x-- bitloop_l   side 0b10   ;               BCLK high
+    out pins, 1         side 0b01   ; left LSB, LRCK -> 1
+    set x, 30           side 0b11
+
+.program i2s_in
+                        ; IN base = GP11 (ADC SDOUT)
+    wait 1 gpio 9       ; sync to start of a left frame
+    wait 0 gpio 9
+    wait 0 gpio 10
+    wait 1 gpio 10      ; skip this rising edge: it carries the right LSB
+.wrap_target
+    wait 0 gpio 10
+    wait 1 gpio 10
+    in pins, 1          ; sample on BCLK rising edge
+.wrap
