@@ -11,5 +11,7 @@
 
 | 路径 | 内容 |
 |---|---|
-| `firmware/hwtest/` | 硬件测试固件，测所有外设，见其中的 README |
-| `firmware/hwtest/prebuilt/` | 编译好的 `.uf2`，直接拖进 RP2350 U 盘 |
+| `firmware/mic/` | **正式固件**：免驱 USB 声卡（2 路麦克风 48/96 kHz 24 bit + 耳机监听），见其中的 README |
+| `firmware/hwtest/` | 硬件测试固件，测所有外设 |
+| `firmware/common/` | 两个固件共用的板级定义和 I2S PIO 程序 |
+| `firmware/*/prebuilt/` | 编译好的 `.uf2`，直接拖进 RP2350 U 盘 |

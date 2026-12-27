@@ -1,0 +1,457 @@
+/*
+ * ECM desktop mic - main firmware
+ *
+ * USB Audio Class 2.0 device (driverless on Windows 10+, macOS, Linux):
+ *   - microphone: 2 channels (capsule A = left, B = right), 48 / 96 kHz, 16 or 24 bit
+ *   - headphones: 2 channels from the computer, mixed with zero-latency direct monitor
+ *   - USB serial console for settings and diagnostics
+ *
+ * Controls:
+ *   knob         headphone volume (TPA6130A2)
+ *   knob push    knob switches to mic gain for 5 s (LED blue), push again to leave
+ *   MUTE         mute microphone (LED red)
+ *   MODE         direct monitor: off -> stereo -> mono
+ *
+ * SPDX-License-Identifier: BSD-3-Clause
+ */
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+
+#include "pico/stdlib.h"
+#include "pico/bootrom.h"
+#include "hardware/clocks.h"
+#include "tusb.h"
+
+#include "board_pins.h"
+#include "codec.h"
+#include "audio_io.h"
+#include "usb_audio.h"
+#include "settings.h"
+
+#define FW_VERSION "1.0"
+
+/* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
+#define SYS_VCO_HZ 1536000000u
+
+static bool g_adc_ok, g_amp_ok;
+
+/* ------------------------------------------------------------------ */
+/* Console over USB CDC                                                 */
+/* ------------------------------------------------------------------ */
+static void cprintf(const char *fmt, ...) {
+    if (!tud_cdc_connected()) return;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if (n > (int)sizeof buf - 1) n = sizeof buf - 1;
+    int off = 0;
+    absolute_time_t t = make_timeout_time_ms(50);
+    while (off < n && !time_reached(t)) {
+        uint32_t w = tud_cdc_write(buf + off, (uint32_t)(n - off));
+        off += (int)w;
+        if (off < n) { tud_cdc_write_flush(); tud_task(); }
+    }
+    tud_cdc_write_flush();
+}
+
+/* ------------------------------------------------------------------ */
+/* LED                                                                  */
+/* ------------------------------------------------------------------ */
+static void led_set(bool r, bool g, bool b) {
+    gpio_put(PIN_LED_R, !r);
+    gpio_put(PIN_LED_G, !g);
+    gpio_put(PIN_LED_B, !b);
+}
+
+/* ------------------------------------------------------------------ */
+/* Inputs, polled at 1 kHz                                              */
+/* ------------------------------------------------------------------ */
+enum { BTN_ENC = 0, BTN_MUTE, BTN_MODE, BTN_N };
+static const uint btn_pin[BTN_N] = { PIN_ENC_SW, PIN_BTN_MUTE, PIN_BTN_MODE };
+static uint8_t btn_stable[BTN_N] = { 1, 1, 1 }, btn_cnt[BTN_N];
+static volatile uint32_t btn_press[BTN_N];
+static volatile int32_t enc_count;
+static uint8_t enc_state;
+#define ENC_COUNTS_PER_DETENT 4
+
+static bool input_poll_cb(repeating_timer_t *t) {
+    (void)t;
+    static const int8_t qdec[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+    uint8_t ab = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
+    enc_count += qdec[(enc_state << 2) | ab];
+    enc_state = ab;
+    for (int i = 0; i < BTN_N; i++) {
+        uint8_t lvl = gpio_get(btn_pin[i]);
+        if (lvl != btn_stable[i]) {
+            if (++btn_cnt[i] >= 20) {
+                btn_stable[i] = lvl;
+                btn_cnt[i] = 0;
+                if (!lvl) btn_press[i]++;
+            }
+        } else {
+            btn_cnt[i] = 0;
+        }
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Applying settings and host controls                                  */
+/* ------------------------------------------------------------------ */
+static int32_t db_to_q16(float db) {
+    return (int32_t)lrintf(65536.0f * powf(10.0f, db / 20.0f));
+}
+
+static void apply_mic_volume(void) {
+    if (!g_adc_ok) return;
+    for (int ch = 0; ch < 2; ch++) {
+        bool mute = g_fu.mic_mute[0] || g_fu.mic_mute[1 + ch];
+        int half_db = (g_fu.mic_vol[0] + g_fu.mic_vol[1 + ch]) / 128 + g_set.trim_hdb[ch];
+        adc_set_dvol(ch, mute ? -1000 : half_db);
+    }
+}
+
+static void apply_spk_volume(void) {
+    for (int ch = 0; ch < 2; ch++) {
+        bool mute = g_fu.spk_mute[0] || g_fu.spk_mute[1 + ch];
+        float db = (g_fu.spk_vol[0] + g_fu.spk_vol[1 + ch]) / 256.0f;
+        g_actl.play_gain_q16[ch] = mute ? 0 : db_to_q16(db);
+    }
+}
+
+static void apply_monitor(void) {
+    g_actl.mon_mode = g_set.mon_mode;
+    g_actl.mon_gain_q16 = db_to_q16((float)g_set.mon_level_db);
+}
+
+static void apply_hp(void) {
+    if (g_amp_ok) amp_set(g_set.hp_vol, false);
+}
+
+static void apply_pga(void) {
+    if (g_adc_ok) adc_set_pga(g_set.pga_db);
+}
+
+static void adc_off_cb(void) { if (g_adc_ok) adc_power(false); }
+static void adc_on_cb(void)  { if (g_adc_ok) adc_power(true); }
+
+/* ------------------------------------------------------------------ */
+/* Levels                                                               */
+/* ------------------------------------------------------------------ */
+static int32_t lvl_peak[2];           // peak over the current 200 ms window
+static int32_t lvl_show[2];           // last finished window
+static uint32_t last_hot_ms, last_clip_ms;
+
+static float to_dbfs(int32_t v) {
+    if (v < 1) v = 1;
+    return 20.0f * log10f((float)v / 8388608.0f);
+}
+
+static void levels_task(uint32_t now) {
+    static uint32_t seq, win_start;
+    if (g_astat.seq != seq) {
+        seq = g_astat.seq;
+        for (int c = 0; c < 2; c++) {
+            int32_t p = g_astat.peak[c];
+            if (p > lvl_peak[c]) lvl_peak[c] = p;
+            if (p >= 7476000) last_clip_ms = now;          // >= -1 dBFS
+            else if (p >= 2100000) last_hot_ms = now;      // >= -12 dBFS
+        }
+    }
+    if (now - win_start >= 200) {
+        win_start = now;
+        lvl_show[0] = lvl_peak[0]; lvl_show[1] = lvl_peak[1];
+        lvl_peak[0] = lvl_peak[1] = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* UI                                                                   */
+/* ------------------------------------------------------------------ */
+static const char *mon_name[MON_COUNT] = { "off", "stereo", "mono" };
+static bool knob_gain_mode;
+static uint32_t knob_gain_until, mode_flash_until;
+
+static void ui_task(uint32_t now) {
+    static uint32_t seen[BTN_N];
+    static int32_t last_det;
+
+    if (seen[BTN_MUTE] != btn_press[BTN_MUTE]) {
+        seen[BTN_MUTE] = btn_press[BTN_MUTE];
+        g_actl.mic_mute = !g_actl.mic_mute;
+        cprintf("[MUTE] mic %s\r\n", g_actl.mic_mute ? "muted" : "live");
+    }
+    if (seen[BTN_MODE] != btn_press[BTN_MODE]) {
+        seen[BTN_MODE] = btn_press[BTN_MODE];
+        g_set.mon_mode = (int8_t)((g_set.mon_mode + 1) % MON_COUNT);
+        apply_monitor();
+        settings_mark_dirty();
+        mode_flash_until = now + 800;
+        cprintf("[MON] direct monitor %s\r\n", mon_name[g_set.mon_mode]);
+    }
+    if (seen[BTN_ENC] != btn_press[BTN_ENC]) {
+        seen[BTN_ENC] = btn_press[BTN_ENC];
+        knob_gain_mode = !knob_gain_mode;
+        knob_gain_until = now + 5000;
+        cprintf("[KNOB] %s\r\n", knob_gain_mode ? "mic gain" : "headphone volume");
+    }
+    if (knob_gain_mode && (int32_t)(now - knob_gain_until) > 0) knob_gain_mode = false;
+
+    int32_t cnt = enc_count;
+    int32_t det = cnt >= 0 ? cnt / ENC_COUNTS_PER_DETENT
+                           : -((-cnt + ENC_COUNTS_PER_DETENT - 1) / ENC_COUNTS_PER_DETENT);
+    if (det != last_det) {
+        int d = (int)(det - last_det);
+        last_det = det;
+        if (knob_gain_mode) {
+            int g = g_set.pga_db + d;
+            g_set.pga_db = (int8_t)(g < 0 ? 0 : g > 42 ? 42 : g);
+            apply_pga();
+            knob_gain_until = now + 5000;
+            cprintf("[GAIN] mic %d dB\r\n", g_set.pga_db);
+        } else {
+            int v = g_set.hp_vol + d;
+            g_set.hp_vol = (int8_t)(v < 0 ? 0 : v > 63 ? 63 : v);
+            apply_hp();
+            cprintf("[VOL] headphones %d/63\r\n", g_set.hp_vol);
+        }
+        settings_mark_dirty();
+    }
+
+    /* LED, highest priority first */
+    if (!g_adc_ok || !g_amp_ok) {                       // hardware fault: fast red blink
+        led_set((now / 100) & 1, false, false);
+    } else if (g_actl.mic_mute) {
+        led_set(true, false, false);
+    } else if ((int32_t)(mode_flash_until - now) > 0) {
+        if (g_set.mon_mode == MON_OFF) led_set(true, true, true);
+        else if (g_set.mon_mode == MON_STEREO) led_set(false, true, true);
+        else led_set(true, false, true);
+    } else if (now - last_clip_ms < 300) {
+        led_set(true, false, false);
+    } else if (knob_gain_mode) {
+        led_set(false, false, true);
+    } else if (now - last_hot_ms < 300) {
+        led_set(true, true, false);
+    } else if (!tud_mounted()) {
+        led_set(false, false, (now / 500) & 1);       // standalone: slow blue blink
+    } else {
+        led_set(false, true, false);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Console commands                                                     */
+/* ------------------------------------------------------------------ */
+static bool live_meter;
+
+static void print_help(void) {
+    cprintf("\r\n=== ECM Desktop Mic %s ===\r\n", FW_VERSION);
+    cprintf("  s  status                     l  live level meter on/off\r\n");
+    cprintf("  [ ]  mic gain -/+ 1 dB         + -  headphone volume\r\n");
+    cprintf("  1 2  trim capsule A -/+ 0.5 dB 3 4  trim capsule B -/+ 0.5 dB\r\n");
+    cprintf("  m  direct monitor off/stereo/mono   < >  monitor level -/+ 1 dB\r\n");
+    cprintf("  u  mute mic on/off\r\n");
+    cprintf("  w  save settings now          R  reset settings to defaults\r\n");
+    cprintf("  b  reboot to BOOTSEL (firmware update)\r\n");
+}
+
+static void print_status(void) {
+    uint8_t asi = 0, sts1 = 0;
+    if (g_adc_ok) { codec_read(ADC5120_ADDR, 0x15, &asi); codec_read(ADC5120_ADDR, 0x77, &sts1); }
+    static const char *fmt[3] = { "idle", "16-bit", "24-bit" };
+    cprintf("\r\n--- status ---\r\n");
+    cprintf("sample rate   : %lu Hz (clk_sys %lu Hz)\r\n", (unsigned long)audio_io_rate(),
+            (unsigned long)clock_get_hz(clk_sys));
+    cprintf("USB           : %s, mic stream %s, headphone stream %s\r\n",
+            tud_mounted() ? "connected" : "not connected",
+            fmt[usb_audio_mic_alt() % 3], fmt[usb_audio_spk_alt() % 3]);
+    cprintf("codecs        : ADC %s (ASI_STS %02X, DEV_STS1 %02X), amp %s\r\n",
+            g_adc_ok ? "ok" : "MISSING", asi, sts1, g_amp_ok ? "ok" : "MISSING");
+    cprintf("mic gain      : %d dB analog, trim A %+.1f dB, B %+.1f dB, %s\r\n", g_set.pga_db,
+            g_set.trim_hdb[0] / 2.0, g_set.trim_hdb[1] / 2.0, g_actl.mic_mute ? "MUTED" : "live");
+    cprintf("host mic vol  : master %+.1f, A %+.1f, B %+.1f dB%s\r\n", g_fu.mic_vol[0] / 256.0,
+            g_fu.mic_vol[1] / 256.0, g_fu.mic_vol[2] / 256.0,
+            (g_fu.mic_mute[0] || g_fu.mic_mute[1] || g_fu.mic_mute[2]) ? " (host mute)" : "");
+    cprintf("host play vol : master %+.1f, L %+.1f, R %+.1f dB%s\r\n", g_fu.spk_vol[0] / 256.0,
+            g_fu.spk_vol[1] / 256.0, g_fu.spk_vol[2] / 256.0,
+            (g_fu.spk_mute[0] || g_fu.spk_mute[1] || g_fu.spk_mute[2]) ? " (host mute)" : "");
+    cprintf("headphones    : volume %d/63, direct monitor %s at %+d dB\r\n", g_set.hp_vol,
+            mon_name[g_set.mon_mode], g_set.mon_level_db);
+    cprintf("levels        : A %.1f dBFS, B %.1f dBFS (peak, 200 ms)\r\n",
+            to_dbfs(lvl_show[0]), to_dbfs(lvl_show[1]));
+    cprintf("counters      : capture overflow %lu, playback underrun %lu, I2S underrun %lu\r\n",
+            (unsigned long)g_astat.cap_overflows, (unsigned long)g_astat.play_underruns,
+            (unsigned long)g_astat.tx_underruns);
+    cprintf("settings      : %s\r\n", settings_dirty() ? "changed, not saved yet" : "saved");
+}
+
+static void console_task(uint32_t now) {
+    static bool was_connected;
+    static uint32_t last_meter;
+    bool conn = tud_cdc_connected();
+    if (conn && !was_connected) print_help();
+    was_connected = conn;
+
+    if (live_meter && now - last_meter >= 200) {
+        last_meter = now;
+        cprintf("A %6.1f  B %6.1f dBFS peak\r\n", to_dbfs(lvl_show[0]), to_dbfs(lvl_show[1]));
+    }
+
+    while (tud_cdc_available()) {
+        int c = tud_cdc_read_char();
+        bool changed = true;
+        switch (c) {
+        case 'h': case '?': case '\r': print_help(); changed = false; break;
+        case 's': print_status(); changed = false; break;
+        case 'l': live_meter = !live_meter; changed = false; break;
+        case '[': case ']':
+            g_set.pga_db = (int8_t)(g_set.pga_db + (c == ']' ? 1 : -1));
+            if (g_set.pga_db < 0) g_set.pga_db = 0;
+            if (g_set.pga_db > 42) g_set.pga_db = 42;
+            apply_pga();
+            cprintf("mic gain %d dB\r\n", g_set.pga_db);
+            break;
+        case '+': case '=': case '-': case '_': {
+            int v = g_set.hp_vol + ((c == '+' || c == '=') ? 1 : -1);
+            g_set.hp_vol = (int8_t)(v < 0 ? 0 : v > 63 ? 63 : v);
+            apply_hp();
+            cprintf("headphone volume %d/63\r\n", g_set.hp_vol);
+            break;
+        }
+        case '1': case '2': case '3': case '4': {
+            int ch = (c >= '3');
+            int d = (c == '2' || c == '4') ? 1 : -1;
+            int t = g_set.trim_hdb[ch] + d;
+            g_set.trim_hdb[ch] = (int8_t)(t < -24 ? -24 : t > 24 ? 24 : t);
+            apply_mic_volume();
+            cprintf("trim %c %+.1f dB\r\n", ch ? 'B' : 'A', g_set.trim_hdb[ch] / 2.0);
+            break;
+        }
+        case 'm':
+            g_set.mon_mode = (int8_t)((g_set.mon_mode + 1) % MON_COUNT);
+            apply_monitor();
+            cprintf("direct monitor %s\r\n", mon_name[g_set.mon_mode]);
+            break;
+        case '<': case '>': {
+            int v = g_set.mon_level_db + (c == '>' ? 1 : -1);
+            g_set.mon_level_db = (int8_t)(v < -40 ? -40 : v > 12 ? 12 : v);
+            apply_monitor();
+            cprintf("monitor level %+d dB\r\n", g_set.mon_level_db);
+            break;
+        }
+        case 'u':
+            g_actl.mic_mute = !g_actl.mic_mute;
+            cprintf("mic %s\r\n", g_actl.mic_mute ? "muted" : "live");
+            changed = false;
+            break;
+        case 'w':
+            settings_save();
+            cprintf("settings saved\r\n");
+            changed = false;
+            break;
+        case 'R':
+            settings_defaults();
+            apply_pga(); apply_hp(); apply_monitor(); apply_mic_volume();
+            cprintf("settings reset to defaults (press w to save)\r\n");
+            break;
+        case 'b':
+            cprintf("rebooting to BOOTSEL...\r\n");
+            sleep_ms(100);
+            reset_usb_boot(0, 0);
+            break;
+        default:
+            changed = false;
+            break;
+        }
+        if (changed) settings_mark_dirty();
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                 */
+/* ------------------------------------------------------------------ */
+int main(void) {
+    set_sys_clock_pll(SYS_VCO_HZ, 5, 5);
+
+    const uint leds[3] = { PIN_LED_R, PIN_LED_G, PIN_LED_B };
+    for (int i = 0; i < 3; i++) {
+        gpio_init(leds[i]);
+        gpio_put(leds[i], 1);
+        gpio_set_dir(leds[i], GPIO_OUT);
+    }
+    led_set(false, false, true);
+
+    const uint ins[5] = { PIN_ENC_A, PIN_ENC_B, PIN_ENC_SW, PIN_BTN_MUTE, PIN_BTN_MODE };
+    for (int i = 0; i < 5; i++) {
+        gpio_init(ins[i]);
+        gpio_set_dir(ins[i], GPIO_IN);
+        gpio_disable_pulls(ins[i]);            // external pull-ups on PCB2 (RP2350 E9)
+    }
+    enc_state = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
+
+    gpio_init(PIN_XSMT);
+    gpio_put(PIN_XSMT, 0);                     // DAC muted until I2S runs
+    gpio_set_dir(PIN_XSMT, GPIO_OUT);
+
+    settings_load();
+    g_fu.mic_vol[0] = g_fu.mic_vol[1] = g_fu.mic_vol[2] = 0;
+    g_fu.spk_vol[0] = g_fu.spk_vol[1] = g_fu.spk_vol[2] = 0;
+
+    codec_i2c_init();
+    g_adc_ok = codec_present(ADC5120_ADDR);
+    g_amp_ok = codec_present(TPA6130_ADDR);
+    if (g_adc_ok) {
+        adc_init();
+        apply_pga();
+        apply_mic_volume();
+    }
+    if (g_amp_ok) {
+        amp_init();
+        amp_set(g_set.hp_vol, true);           // muted while clocks start
+    }
+    apply_monitor();
+    apply_spk_volume();
+
+    audio_io_init(48000);
+    sleep_ms(10);
+    gpio_put(PIN_XSMT, 1);
+    if (g_adc_ok) adc_power(true);
+    sleep_ms(50);
+    apply_hp();
+
+    tud_init(BOARD_TUD_RHPORT);
+
+    static repeating_timer_t poll_timer;
+    add_repeating_timer_ms(-1, input_poll_cb, NULL, &poll_timer);
+
+    for (;;) {
+        tud_task();
+        usb_audio_task();
+
+        uint32_t fs;
+        if (usb_audio_take_rate_request(&fs) && fs != audio_io_rate()) {
+            audio_io_set_rate(fs, adc_off_cb, adc_on_cb);
+        }
+        if (usb_audio_take_ctrl_change()) {
+            apply_mic_volume();
+            apply_spk_volume();
+        }
+
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        levels_task(now);
+        ui_task(now);
+        console_task(now);
+
+        // save changed settings once things are quiet and no audio is streaming
+        if (settings_dirty() && settings_dirty_age_ms() > 3000 &&
+            !usb_audio_mic_alt() && !usb_audio_spk_alt()) {
+            settings_save();
+        }
+    }
+}

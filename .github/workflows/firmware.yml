@@ -1,18 +1,21 @@
-name: Build hwtest firmware
+name: Build firmware
 
 on:
   push:
     paths:
-      - "firmware/hwtest/**"
-      - ".github/workflows/hwtest.yml"
+      - "firmware/**"
+      - ".github/workflows/firmware.yml"
   pull_request:
     paths:
-      - "firmware/hwtest/**"
+      - "firmware/**"
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        target: [mic, hwtest]
     steps:
       - uses: actions/checkout@v4
 
@@ -28,15 +31,15 @@ jobs:
           git clone --depth 1 -b 2.2.0 https://github.com/raspberrypi/pico-sdk.git $HOME/pico-sdk
           git -C $HOME/pico-sdk submodule update --init --depth 1 lib/tinyusb
 
-      - name: Build
+      - name: Build ${{ matrix.target }}
         run: |
-          cmake -S firmware/hwtest -B build -G Ninja \
+          cmake -S firmware/${{ matrix.target }} -B build -G Ninja \
             -DPICO_SDK_PATH=$HOME/pico-sdk -DCMAKE_BUILD_TYPE=Release
           cmake --build build
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ecm_mic_hwtest
+          name: firmware-${{ matrix.target }}
           path: |
-            build/ecm_mic_hwtest.uf2
-            build/ecm_mic_hwtest.elf
+            build/*.uf2
+            build/*.elf

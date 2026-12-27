@@ -1,0 +1,263 @@
+#include <string.h>
+#include "tusb.h"
+#include "usb_descriptors.h"
+#include "usb_audio.h"
+#include "audio_io.h"
+
+static const uint32_t sample_rates[] = { 48000, 96000 };
+#define N_RATES TU_ARRAY_SIZE(sample_rates)
+
+#define SPK_VOL_MIN  (-60 * 256)
+#define SPK_VOL_MAX  0
+#define MIC_VOL_MIN  (-40 * 256)
+#define MIC_VOL_MAX  (12 * 256)
+#define VOL_RES      128          // 0.5 dB
+
+usb_fu_state_t g_fu;
+
+static uint32_t cur_rate = 48000;
+static volatile bool rate_req, ctrl_changed;
+static uint8_t spk_alt, mic_alt;
+static bool spk_primed;
+
+uint8_t  usb_audio_mic_alt(void) { return mic_alt; }
+uint8_t  usb_audio_spk_alt(void) { return spk_alt; }
+uint32_t usb_audio_cur_rate(void) { return cur_rate; }
+
+bool usb_audio_take_rate_request(uint32_t *fs) {
+    if (!rate_req) return false;
+    rate_req = false;
+    *fs = cur_rate;
+    return true;
+}
+
+bool usb_audio_take_ctrl_change(void) {
+    if (!ctrl_changed) return false;
+    ctrl_changed = false;
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pumps                                                                */
+/* ------------------------------------------------------------------ */
+#define PUMP_FRAMES 64
+static int32_t lr_tmp[PUMP_FRAMES * 2];
+static uint8_t byte_tmp[PUMP_FRAMES * 2 * 4];
+
+static void pump_capture(void) {
+    if (!mic_alt) { cap_flush(); return; }
+    tu_fifo_t *ff = tud_audio_get_ep_in_ff();
+    if (!ff) return;
+    const uint32_t fb = mic_alt == 1 ? 4u : 6u;
+    for (int iter = 0; iter < 8; iter++) {
+        uint32_t space = tu_fifo_remaining(ff) / fb;
+        uint32_t n = cap_available();
+        if (n > space) n = space;
+        if (n > PUMP_FRAMES) n = PUMP_FRAMES;
+        if (!n) break;
+        n = cap_read(lr_tmp, n);
+        uint8_t *p = byte_tmp;
+        for (uint32_t i = 0; i < 2 * n; i++) {
+            int32_t s = lr_tmp[i];
+            if (mic_alt == 1) {
+                int32_t v = (s + 128) >> 8;          // round 24 -> 16 bit
+                if (v > 32767) v = 32767;
+                *p++ = (uint8_t)v; *p++ = (uint8_t)(v >> 8);
+            } else {
+                *p++ = (uint8_t)s; *p++ = (uint8_t)(s >> 8); *p++ = (uint8_t)(s >> 16);
+            }
+        }
+        tud_audio_write(byte_tmp, (uint16_t)(n * fb));
+    }
+}
+
+static void pump_playback(void) {
+    if (!spk_alt) return;
+    tu_fifo_t *ff = tud_audio_get_ep_out_ff();
+    if (!ff) return;
+    const uint32_t fb = spk_alt == 1 ? 4u : 6u;
+    if (!spk_primed) {
+        // let the EP FIFO fill to the feedback set-point before we start pulling
+        if (tud_audio_available() < tu_fifo_depth(ff) / 2) return;
+        spk_primed = true;
+    }
+    const uint32_t target = (audio_io_rate() / 1000u) * 2u;    // keep ~2 ms in the ring
+    uint32_t lvl = play_level();
+    while (lvl < target) {
+        uint32_t n = target - lvl;
+        uint32_t avail = tud_audio_available() / fb;
+        if (n > avail) n = avail;
+        if (n > PUMP_FRAMES) n = PUMP_FRAMES;
+        if (!n) break;
+        tud_audio_read(byte_tmp, (uint16_t)(n * fb));
+        const uint8_t *p = byte_tmp;
+        for (uint32_t i = 0; i < 2 * n; i++) {
+            if (spk_alt == 1) {
+                int16_t v = (int16_t)(p[0] | (p[1] << 8));
+                lr_tmp[i] = (int32_t)v << 8;
+                p += 2;
+            } else {
+                int32_t v = (int32_t)((uint32_t)p[0] << 8 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 24) >> 8;
+                lr_tmp[i] = v;
+                p += 3;
+            }
+        }
+        play_write(lr_tmp, n);
+        lvl += n;
+    }
+}
+
+void usb_audio_task(void) {
+    pump_capture();
+    pump_playback();
+}
+
+/* ------------------------------------------------------------------ */
+/* Interface (alt setting) callbacks                                    */
+/* ------------------------------------------------------------------ */
+static void set_alt(uint8_t itf, uint8_t alt) {
+    if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
+        mic_alt = alt;
+        cap_flush();
+    } else if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
+        spk_alt = alt;
+        spk_primed = false;
+        play_flush();
+    }
+}
+
+bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    (void)rhport;
+    set_alt(tu_u16_low(tu_le16toh(p_request->wIndex)), tu_u16_low(tu_le16toh(p_request->wValue)));
+    return true;
+}
+
+bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    (void)rhport;
+    uint8_t itf = tu_u16_low(tu_le16toh(p_request->wIndex));
+    uint8_t alt = tu_u16_low(tu_le16toh(p_request->wValue));
+    if (alt == 0) set_alt(itf, 0);
+    return true;
+}
+
+void tud_umount_cb(void) {
+    mic_alt = 0;
+    spk_alt = 0;
+}
+
+void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedback_params_t *feedback_param) {
+    (void)func_id;
+    (void)alt_itf;
+    feedback_param->method = AUDIO_FEEDBACK_METHOD_FIFO_COUNT;
+    feedback_param->sample_freq = cur_rate;
+}
+
+/* ------------------------------------------------------------------ */
+/* Entity requests                                                      */
+/* ------------------------------------------------------------------ */
+static bool clock_get(uint8_t rhport, audio_control_request_t const *req) {
+    if (req->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ) {
+        if (req->bRequest == AUDIO_CS_REQ_CUR) {
+            audio_control_cur_4_t cur = { (int32_t)tu_htole32(cur_rate) };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &cur, sizeof cur);
+        }
+        if (req->bRequest == AUDIO_CS_REQ_RANGE) {
+            audio_control_range_4_n_t(N_RATES) range = { .wNumSubRanges = tu_htole16(N_RATES) };
+            for (uint8_t i = 0; i < N_RATES; i++) {
+                range.subrange[i].bMin = (int32_t)sample_rates[i];
+                range.subrange[i].bMax = (int32_t)sample_rates[i];
+                range.subrange[i].bRes = 0;
+            }
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &range, sizeof range);
+        }
+    } else if (req->bControlSelector == AUDIO_CS_CTRL_CLK_VALID && req->bRequest == AUDIO_CS_REQ_CUR) {
+        audio_control_cur_1_t valid = { .bCur = 1 };
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &valid, sizeof valid);
+    }
+    return false;
+}
+
+static bool clock_set(audio_control_request_t const *req, uint8_t const *buf) {
+    TU_VERIFY(req->bRequest == AUDIO_CS_REQ_CUR);
+    if (req->bControlSelector != AUDIO_CS_CTRL_SAM_FREQ) return false;
+    TU_VERIFY(req->wLength == sizeof(audio_control_cur_4_t));
+    uint32_t fs = (uint32_t)((audio_control_cur_4_t const *)buf)->bCur;
+    for (uint8_t i = 0; i < N_RATES; i++) {
+        if (sample_rates[i] == fs) {
+            cur_rate = fs;
+            rate_req = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool fu_get(uint8_t rhport, audio_control_request_t const *req, bool spk) {
+    uint8_t ch = req->bChannelNumber;
+    TU_VERIFY(ch < 3);
+    if (req->bControlSelector == AUDIO_FU_CTRL_MUTE && req->bRequest == AUDIO_CS_REQ_CUR) {
+        audio_control_cur_1_t m = { .bCur = spk ? g_fu.spk_mute[ch] : g_fu.mic_mute[ch] };
+        return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &m, sizeof m);
+    }
+    if (req->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
+        if (req->bRequest == AUDIO_CS_REQ_RANGE) {
+            audio_control_range_2_n_t(1) r = {
+                .wNumSubRanges = tu_htole16(1),
+                .subrange[0] = { .bMin = tu_htole16(spk ? SPK_VOL_MIN : MIC_VOL_MIN),
+                                 .bMax = tu_htole16(spk ? SPK_VOL_MAX : MIC_VOL_MAX),
+                                 .bRes = tu_htole16(VOL_RES) }
+            };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &r, sizeof r);
+        }
+        if (req->bRequest == AUDIO_CS_REQ_CUR) {
+            audio_control_cur_2_t v = { .bCur = tu_htole16(spk ? g_fu.spk_vol[ch] : g_fu.mic_vol[ch]) };
+            return tud_audio_buffer_and_schedule_control_xfer(rhport, (tusb_control_request_t const *)req, &v, sizeof v);
+        }
+    }
+    return false;
+}
+
+static bool fu_set(audio_control_request_t const *req, uint8_t const *buf, bool spk) {
+    uint8_t ch = req->bChannelNumber;
+    TU_VERIFY(ch < 3);
+    TU_VERIFY(req->bRequest == AUDIO_CS_REQ_CUR);
+    if (req->bControlSelector == AUDIO_FU_CTRL_MUTE) {
+        TU_VERIFY(req->wLength == sizeof(audio_control_cur_1_t));
+        int8_t m = (int8_t)((audio_control_cur_1_t const *)buf)->bCur;
+        if (spk) g_fu.spk_mute[ch] = m; else g_fu.mic_mute[ch] = m;
+        ctrl_changed = true;
+        return true;
+    }
+    if (req->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
+        TU_VERIFY(req->wLength == sizeof(audio_control_cur_2_t));
+        int32_t v = (int16_t)((audio_control_cur_2_t const *)buf)->bCur;
+        int32_t lo = spk ? SPK_VOL_MIN : MIC_VOL_MIN, hi = spk ? SPK_VOL_MAX : MIC_VOL_MAX;
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+        if (spk) g_fu.spk_vol[ch] = (int16_t)v; else g_fu.mic_vol[ch] = (int16_t)v;
+        ctrl_changed = true;
+        return true;
+    }
+    return false;
+}
+
+bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
+    audio_control_request_t const *req = (audio_control_request_t const *)p_request;
+    switch (req->bEntityID) {
+    case UAC2_ENTITY_CLOCK:            return clock_get(rhport, req);
+    case UAC2_ENTITY_SPK_FEATURE_UNIT: return fu_get(rhport, req, true);
+    case UAC2_ENTITY_MIC_FEATURE_UNIT: return fu_get(rhport, req, false);
+    default: return false;
+    }
+}
+
+bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf) {
+    (void)rhport;
+    audio_control_request_t const *req = (audio_control_request_t const *)p_request;
+    switch (req->bEntityID) {
+    case UAC2_ENTITY_CLOCK:            return clock_set(req, buf);
+    case UAC2_ENTITY_SPK_FEATURE_UNIT: return fu_set(req, buf, true);
+    case UAC2_ENTITY_MIC_FEATURE_UNIT: return fu_set(req, buf, false);
+    default: return false;
+    }
+}

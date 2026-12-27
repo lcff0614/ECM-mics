@@ -1,0 +1,25 @@
+// User settings kept in the last 4 KB sector of the 2 MB flash.
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    int8_t   pga_db;          // analog mic gain 0..42 dB
+    int8_t   hp_vol;          // headphone amp 0..63
+    int8_t   trim_hdb[2];     // per-capsule digital trim, 0.5 dB steps (-24..+24)
+    int8_t   mon_mode;        // MON_OFF / MON_STEREO / MON_MONO
+    int8_t   mon_level_db;    // direct monitor level, -40..+12 dB
+    uint8_t  reserved[20];
+    uint32_t crc;
+} settings_t;
+
+extern settings_t g_set;
+
+void settings_defaults(void);
+bool settings_load(void);      // false -> defaults used
+void settings_save(void);      // erases + programs one sector, ~50 ms with IRQs off
+void settings_mark_dirty(void);
+bool settings_dirty(void);
+uint32_t settings_dirty_age_ms(void);

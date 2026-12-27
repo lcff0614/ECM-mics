@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 
 set(PICO_BOARD ecm_mic CACHE STRING "Board type")
-set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/boards)
+set(PICO_BOARD_HEADER_DIRS ${CMAKE_CURRENT_LIST_DIR}/../common/boards)
 
 include(pico_sdk_import.cmake)
 
@@ -13,7 +13,7 @@ pico_sdk_init()
 
 add_executable(ecm_mic_hwtest src/main.c)
 
-pico_generate_pio_header(ecm_mic_hwtest ${CMAKE_CURRENT_LIST_DIR}/src/i2s.pio)
+pico_generate_pio_header(ecm_mic_hwtest ${CMAKE_CURRENT_LIST_DIR}/../common/i2s.pio)
 
 target_link_libraries(ecm_mic_hwtest
     pico_stdlib

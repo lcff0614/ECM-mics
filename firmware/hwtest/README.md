@@ -121,4 +121,4 @@ ninja
 # 输出 ecm_mic_hwtest.uf2
 ```
 
-仓库里的 GitHub Actions 每次推送都会自动编译，产物在 Actions 页面下载。
+仓库里的 GitHub Actions 每次推送都会自动编译两个固件，产物在 Actions 页面下载。

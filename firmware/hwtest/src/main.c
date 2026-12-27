@@ -29,7 +29,7 @@
 
 #include "i2s.pio.h"
 
-#define FW_VERSION "hwtest 1.0"
+#define FW_VERSION "hwtest 1.1"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -203,7 +203,7 @@ static void __not_in_flash_func(core1_audio)(void) {
             g_stats.tx_underruns = underruns;
             __dmb();
             g_stats.seq++;
-            frames = stuck = changed = 0;
+            frames = stuck = changed = underruns = 0;
             peak[0] = peak[1] = 0; sumsq[0] = sumsq[1] = 0; sum[0] = sum[1] = 0;
         }
     }
@@ -747,7 +747,7 @@ int main(void) {
     gpio_put(PIN_XSMT, 1);                    /* DAC play */
     if (g_adc_ok) adc5120_power(true);
     if (g_amp_ok) tpa_init();
-    sleep_ms(300);
+    sleep_ms(800);                            /* let the ADC settle before measuring */
 
     static repeating_timer_t poll_timer;
     add_repeating_timer_ms(-1, input_poll_cb, NULL, &poll_timer);
