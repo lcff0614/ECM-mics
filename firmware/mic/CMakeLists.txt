@@ -21,6 +21,8 @@ add_executable(ecm_mic
     src/usb_log.c
     src/crash.c
     src/quirk_os_guessing.c
+    src/dsp.c
+    src/webcfg.c
 )
 
 target_include_directories(ecm_mic PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
@@ -37,13 +39,14 @@ target_link_libraries(ecm_mic
     hardware_clocks
     hardware_watchdog
     hardware_irq
+    hardware_vreg
     tinyusb_device
 )
 
 target_compile_options(ecm_mic PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 pico_set_program_name(ecm_mic "ECM Desktop Mic")
-pico_set_program_version(ecm_mic "1.8")
+pico_set_program_version(ecm_mic "2.0")
 
 pico_enable_stdio_usb(ecm_mic 0)
 pico_enable_stdio_uart(ecm_mic 0)

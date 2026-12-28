@@ -7,6 +7,8 @@
 #include "crash.h"
 #include "hardware/structs/usb.h"
 #include "hardware/sync.h"
+#include "pico/time.h"
+#include "dsp.h"
 
 static const uint32_t sample_rates[] = { 48000, 96000 };
 #define N_RATES TU_ARRAY_SIZE(sample_rates)
@@ -42,6 +44,61 @@ bool usb_audio_take_ctrl_change(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Capture DSP: capture ring (core1) -> DSP -> out ring -> USB            */
+/* Runs whether or not the host records, so meters and the A/B match     */
+/* estimator keep working.                                              */
+/* ------------------------------------------------------------------ */
+#define OUT_RING_FRAMES 2048u
+static int32_t out_buf[OUT_RING_FRAMES * 2];
+static uint32_t out_wr, out_rd;
+static int32_t dsp_in[256 * 2], dsp_out[256 * 2];
+usb_dsp_stat_t g_dsp_stat;
+static uint32_t load_busy_us, load_t0, load_hot;
+
+static void out_flush(void) { out_rd = out_wr; }
+
+void usb_audio_dsp_reset(uint32_t fs) {
+    dsp_init(fs);
+    cap_flush();
+    out_flush();
+}
+
+void usb_audio_dsp_task(void) {
+    const uint32_t h = dsp_hop();
+    uint32_t now = time_us_32();
+    if (!load_t0) load_t0 = now;
+    for (int iter = 0; iter < 8 && cap_available() >= h; iter++) {
+        if (OUT_RING_FRAMES - (out_wr - out_rd) < h) {
+            if (!mic_alt) out_flush();
+            else { g_dsp_stat.out_overflows++; out_flush(); }
+        }
+        uint32_t t0 = time_us_32();
+        cap_read(dsp_in, h);
+        dsp_process(dsp_in, dsp_out);
+        for (uint32_t i = 0; i < h; i++) {
+            uint32_t k = ((out_wr + i) & (OUT_RING_FRAMES - 1)) * 2;
+            out_buf[k] = dsp_out[2 * i];
+            out_buf[k + 1] = dsp_out[2 * i + 1];
+        }
+        out_wr += h;
+        load_busy_us += time_us_32() - t0;
+        g_dsp_stat.blocks++;
+    }
+    now = time_us_32();
+    if (now - load_t0 >= 500000) {               // DSP share of real time, every 0.5 s
+        uint32_t pct = (uint32_t)(((uint64_t)load_busy_us * 100u) / (now - load_t0));
+        g_dsp_stat.load_pct = (uint8_t)(pct > 255 ? 255 : pct);
+        if (g_dsp_stat.load_pct > g_dsp_stat.load_max) g_dsp_stat.load_max = g_dsp_stat.load_pct;
+        // more than 85 % for a whole second: the noise reduction is the heavy part, drop it
+        if (pct > 85) {
+            if (++load_hot >= 2 && g_dsp_cfg.nr) { g_dsp_cfg.nr = 0; g_dsp_stat.overload = 1; }
+        } else load_hot = 0;
+        load_busy_us = 0;
+        load_t0 = now;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Pumps                                                                */
 /* ------------------------------------------------------------------ */
 #define PUMP_FRAMES 64
@@ -49,17 +106,22 @@ static int32_t lr_tmp[PUMP_FRAMES * 2];
 static uint8_t byte_tmp[PUMP_FRAMES * 2 * 4];
 
 static void pump_capture(void) {
-    if (!mic_alt) { cap_flush(); return; }
+    if (!mic_alt) { out_flush(); return; }
     tu_fifo_t *ff = tud_audio_get_ep_in_ff();
     if (!ff) return;
     const uint32_t fb = mic_alt == 1 ? 4u : 6u;
     for (int iter = 0; iter < 8; iter++) {
         uint32_t space = tu_fifo_remaining(ff) / fb;
-        uint32_t n = cap_available();
+        uint32_t n = out_wr - out_rd;
         if (n > space) n = space;
         if (n > PUMP_FRAMES) n = PUMP_FRAMES;
         if (!n) break;
-        n = cap_read(lr_tmp, n);
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t k = ((out_rd + i) & (OUT_RING_FRAMES - 1)) * 2;
+            lr_tmp[2 * i] = out_buf[k];
+            lr_tmp[2 * i + 1] = out_buf[k + 1];
+        }
+        out_rd += n;
         uint8_t *p = byte_tmp;
         for (uint32_t i = 0; i < 2 * n; i++) {
             int32_t s = lr_tmp[i];
@@ -125,7 +187,7 @@ static void set_alt(uint8_t itf, uint8_t alt) {
     ulog(UEV_ALT, itf, alt, 0, 0);
     if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
         mic_alt = alt;
-        cap_flush();
+        out_flush();
     } else if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
         spk_alt = alt;
         spk_primed = false;

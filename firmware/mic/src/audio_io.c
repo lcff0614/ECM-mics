@@ -182,7 +182,10 @@ static void i2s_start(uint32_t fs) {
     sm_config_set_sideset_pins(&c, PIN_I2S_FSYNC);
     sm_config_set_out_shift(&c, false, true, 32);
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_TX);
-    sm_config_set_clkdiv_int_frac8(&c, clock_get_hz(clk_sys) / (fs * 128u), 0);
+    // two PIO cycles per BCLK: with a .5 fractional divider the cycles alternate n, n+1,
+    // so every BCLK period is still an exact number of system clocks (duty 48/52 %)
+    uint32_t div256 = (uint32_t)(((uint64_t)clock_get_hz(clk_sys) * 2u) / fs);   // = clk*256/(fs*128)
+    sm_config_set_clkdiv_int_frac8(&c, div256 >> 8, (uint8_t)(div256 & 0xFF));
     pio_sm_init(pio, SM_TX, off_tx + i2s_out_offset_entry_point, &c);
     const uint32_t outs = (1u << PIN_I2S_DIN) | (1u << PIN_I2S_FSYNC) | (1u << PIN_I2S_BCLK);
     pio_sm_set_pins_with_mask(pio, SM_TX, 0, outs);

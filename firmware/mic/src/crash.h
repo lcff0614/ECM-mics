@@ -23,6 +23,8 @@ enum {
     ST_CB_ALT,           // USB callback: stream start / stop
     ST_CB_PLAY_FLUSH,    // USB callback: waiting for core1 to flush playback
     ST_CB_REQ,           // USB callback: clock / feature unit request
+    ST_DSP,              // capture DSP block
+    ST_WEBCFG,           // WebUSB configuration channel
     ST_COUNT
 };
 

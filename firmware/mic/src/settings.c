@@ -1,12 +1,13 @@
 #include <string.h>
 #include "settings.h"
 #include "audio_io.h"
+#include <stddef.h>
 #include "pico/stdlib.h"
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 
 #define SETTINGS_MAGIC   0x45434D31u   // "ECM1"
-#define SETTINGS_VERSION 1
+#define SETTINGS_VERSION 2
 #define SETTINGS_OFFSET  (PICO_FLASH_SIZE_BYTES - FLASH_SECTOR_SIZE)
 
 settings_t g_set;
@@ -32,14 +33,26 @@ void settings_defaults(void) {
     g_set.trim_hdb[1] = 0;
     g_set.mon_mode = MON_STEREO;
     g_set.mon_level_db = 0;
+    dsp_cfg_defaults(&g_set.dsp);
+    g_set.match_cdb = 0;
 }
 
 bool settings_load(void) {
     const settings_t *f = (const settings_t *)(XIP_BASE + SETTINGS_OFFSET);
-    if (f->magic == SETTINGS_MAGIC && f->version == SETTINGS_VERSION &&
-        f->crc == crc32((const uint8_t *)f, offsetof(settings_t, crc))) {
-        memcpy(&g_set, f, sizeof g_set);
-        return true;
+    if (f->magic == SETTINGS_MAGIC && f->crc == crc32((const uint8_t *)f, offsetof(settings_t, crc))) {
+        if (f->version == SETTINGS_VERSION) {
+            memcpy(&g_set, f, sizeof g_set);
+            return true;
+        }
+        if (f->version == 1) {              // 1.x settings: keep them, add DSP defaults
+            memcpy(&g_set, f, sizeof g_set);
+            g_set.version = SETTINGS_VERSION;
+            dsp_cfg_defaults(&g_set.dsp);
+            g_set.pad = 0;
+            g_set.match_cdb = 0;
+            memset(g_set.reserved, 0, sizeof g_set.reserved);
+            return true;
+        }
     }
     settings_defaults();
     return false;

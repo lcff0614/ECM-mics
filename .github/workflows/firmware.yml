@@ -11,6 +11,15 @@ on:
   workflow_dispatch:
 
 jobs:
+  dsp-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Capture DSP tests on the host
+        run: |
+          gcc -O2 -Wall -o dsp_test firmware/mic/test/dsp_test.c -lm
+          ./dsp_test
+
   build:
     runs-on: ubuntu-24.04
     strategy:

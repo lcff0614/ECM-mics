@@ -16,6 +16,7 @@ enum {
     ITF_NUM_AUDIO_STREAMING_MIC,
     ITF_NUM_CDC,
     ITF_NUM_CDC_DATA,
+    ITF_NUM_VENDOR,         // WebUSB configuration channel (WinUSB via MS OS 2.0, no driver)
     ITF_NUM_TOTAL
 };
 
@@ -25,6 +26,12 @@ enum {
 #define EPNUM_CDC_NOTIF   0x83
 #define EPNUM_CDC_OUT     0x04
 #define EPNUM_CDC_IN      0x84
+#define EPNUM_VENDOR_OUT  0x05
+#define EPNUM_VENDOR_IN   0x85
+
+// WebUSB / Microsoft OS 2.0 vendor request codes (also in the BOS descriptor)
+enum { VENDOR_REQUEST_WEBUSB = 1, VENDOR_REQUEST_MICROSOFT = 2 };
+#define WEBUSB_LANDING_URL "lcff0614.github.io/ECM-mics/"
 
 #define AUDIO_MAX_RATE      96000
 #define AUDIO_N_CHANNELS    2

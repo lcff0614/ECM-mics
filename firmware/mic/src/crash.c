@@ -40,7 +40,7 @@ static const char *stage_names[ST_COUNT] = {
     "rate switch: ADC off", "rate switch: I2S restart", "rate switch: settle", "rate switch: ADC on",
     "rate switch: wait core1 resume", "apply host volume", "levels", "buttons/LED", "console",
     "console print", "flash save", "USB cb: stream start/stop", "USB cb: playback flush",
-    "USB cb: clock/volume request",
+    "USB cb: clock/volume request", "capture DSP", "web config",
 };
 
 const char *crash_stage_name(uint32_t st) { return st < ST_COUNT ? stage_names[st] : "?"; }

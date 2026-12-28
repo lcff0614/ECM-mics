@@ -4,6 +4,8 @@
  * USB Audio Class 2.0 device (driverless on Windows 10+, macOS, Linux):
  *   - microphone: 2 channels (capsule A = left, B = right), 48 / 96 kHz, 16 or 24 bit
  *   - headphones: 2 channels from the computer, mixed with zero-latency direct monitor
+ *   - capture DSP on core0: A/B auto-match, low-cut, noise reduction, gate, AGC + limiter
+ *   - WebUSB configuration page (Chrome / Edge, no driver): lcff0614.github.io/ECM-mics
  *   - USB serial console for settings and diagnostics
  *
  * Controls:
@@ -19,10 +21,12 @@
 #include <stdarg.h>
 #include <string.h>
 #include <math.h>
+#include <stdlib.h>
 
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
 #include "hardware/clocks.h"
+#include "hardware/vreg.h"
 #include "tusb.h"
 
 #include "board_pins.h"
@@ -33,10 +37,13 @@
 #include "usb_log.h"
 #include "crash.h"
 #include "usb_descriptors.h"
+#include "dsp.h"
+#include "webcfg.h"
+#include "version.h"
 
-#define FW_VERSION "1.8"
-
-/* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
+/* 153.6 MHz = 1536 MHz / 5 / 2. I2S needs clk/(fs*128): 25 at 48 kHz, 12.5 at 96 kHz; with two PIO
+   cycles per BCLK the .5 divider still gives an exact BCLK period. 2.4 % above the RP2350's 150 MHz
+   rating, so the core voltage goes from 1.10 V to 1.15 V for margin. */
 #define SYS_VCO_HZ 1536000000u
 
 static bool g_adc_ok, g_amp_ok;
@@ -175,6 +182,14 @@ static void apply_hp(void) {
 
 static void apply_pga(void) {
     if (g_adc_ok) adc_set_pga(g_set.pga_db);
+}
+
+void app_params_changed(void) {
+    apply_pga();
+    apply_hp();
+    apply_monitor();
+    apply_mic_volume();
+    settings_mark_dirty();
 }
 
 static void adc_off_cb(void) { if (g_adc_ok) adc_power(false); }
@@ -417,7 +432,7 @@ static void print_help(void) {
     cprintf("  [ ]  mic gain -/+ 1 dB         + -  headphone volume\r\n");
     cprintf("  1 2  trim capsule A -/+ 0.5 dB 3 4  trim capsule B -/+ 0.5 dB\r\n");
     cprintf("  m  direct monitor off/stereo/mono   < >  monitor level -/+ 1 dB\r\n");
-    cprintf("  u  mute mic on/off\r\n");
+    cprintf("  u  mute mic on/off            d  capture DSP status (settings: web page)\r\n");
     cprintf("  k  live button/knob/LED diagnostics on/off   t  LED colour test\r\n");
     cprintf("  e  live USB event log on/off   E  print the last 256 USB events\r\n");
     cprintf("  c  report of the last hang / crash (if the watchdog restarted the board)\r\n");
@@ -599,8 +614,31 @@ static void console_task(uint32_t now) {
             cprintf("settings saved\r\n");
             changed = false;
             break;
+        case 'd': {
+            dsp_meter_t dm;
+            dsp_meter(&dm, false);
+            const dsp_cfg_t *dc = &g_dsp_cfg;
+            cprintf("\r\n--- capture DSP ---\r\n");
+            cprintf("auto-match %s: raw A-B %+.2f dB (%lu blocks learned)\r\n", dc->automatch ? "on" : "off",
+                    dm.match_db, (unsigned long)dm.match_updates);
+            cprintf("low-cut %s, output %s\r\n", dc->hpf == 2 ? "120 Hz" : dc->hpf == 1 ? "80 Hz" : "off",
+                    dc->out_mode ? "mono (A+B)" : "stereo (A, B)");
+            cprintf("noise reduction %s, depth %d dB, now %+.1f dB%s\r\n", dc->nr ? "on" : "off", dc->nr_depth_db,
+                    dm.nr_db, g_dsp_stat.overload ? " (SWITCHED OFF: CPU overload)" : "");
+            cprintf("gate %s, opens %d dB over the floor, closed -%d dB, now %+.1f dB\r\n", dc->gate ? "on" : "off",
+                    dc->gate_margin_db, dc->gate_range_db, dm.gate_db);
+            cprintf("AGC %s, target %d dBFS, max +%d dB, now %+.1f dB, limiter %.1f dB\r\n", dc->agc ? "on" : "off",
+                    dc->agc_target_db, dc->agc_max_db, dm.agc_db, dm.lim_db);
+            cprintf("noise floor %.1f dBFS, level %.1f dBFS, voice %s, latency %u frames\r\n", dm.floor_db,
+                    dm.level_db, dm.voice ? "yes" : "no", dm.latency);
+            cprintf("CPU %u %% (max %u %%), DSP blocks %lu, USB output drops %lu\r\n", g_dsp_stat.load_pct,
+                    g_dsp_stat.load_max, (unsigned long)g_dsp_stat.blocks, (unsigned long)g_dsp_stat.out_overflows);
+            changed = false;
+            break;
+        }
         case 'R':
             settings_defaults();
+            g_dsp_cfg = g_set.dsp;
             apply_pga(); apply_hp(); apply_monitor(); apply_mic_volume();
             cprintf("settings reset to defaults (press w to save)\r\n");
             break;
@@ -621,7 +659,9 @@ static void console_task(uint32_t now) {
 int main(void) {
     crash_init();
     ulog_init(crash_have_report());
-    set_sys_clock_pll(SYS_VCO_HZ, 5, 5);
+    vreg_set_voltage(VREG_VOLTAGE_1_15);
+    busy_wait_us(1000);
+    set_sys_clock_pll(SYS_VCO_HZ, 5, 2);
 
     const uint leds[3] = { PIN_LED_R, PIN_LED_G, PIN_LED_B };
     for (int i = 0; i < 3; i++) {
@@ -645,6 +685,9 @@ int main(void) {
     gpio_set_dir(PIN_XSMT, GPIO_OUT);
 
     settings_load();
+    dsp_cfg_clamp(&g_set.dsp);
+    g_dsp_cfg = g_set.dsp;
+    dsp_match_set((float)g_set.match_cdb / 100.0f);
     g_fu.mic_vol[0] = g_fu.mic_vol[1] = g_fu.mic_vol[2] = 0;
     g_fu.spk_vol[0] = g_fu.spk_vol[1] = g_fu.spk_vol[2] = 0;
 
@@ -664,6 +707,7 @@ int main(void) {
     apply_spk_volume();
 
     audio_io_init(48000);
+    usb_audio_dsp_reset(48000);
     sleep_ms(10);
     gpio_put(PIN_XSMT, 1);
     if (g_adc_ok) adc_power(true);
@@ -684,6 +728,8 @@ int main(void) {
         crash_heartbeat();
         g_stage = ST_TUD_TASK;
         tud_task();
+        g_stage = ST_DSP;
+        usb_audio_dsp_task();
         g_stage = ST_PUMP;
         usb_audio_task();
 
@@ -691,6 +737,7 @@ int main(void) {
         if (usb_audio_take_rate_request(&fs) && fs != audio_io_rate()) {
             uint32_t t0 = to_ms_since_boot(get_absolute_time());
             audio_io_set_rate(fs, adc_off_cb, adc_on_cb);
+            usb_audio_dsp_reset(fs);
             uint32_t dt = to_ms_since_boot(get_absolute_time()) - t0;
             ulog(UEV_RATE_APPLY, (uint8_t)(dt > 255 ? 255 : dt), 0, 0, (int32_t)fs);
         }
@@ -707,6 +754,17 @@ int main(void) {
         ui_task(now);
         g_stage = ST_CONSOLE;
         console_task(now);
+        g_stage = ST_WEBCFG;
+        webcfg_task(now);
+
+        // keep the learned A/B match across power cycles (at most every 10 min, only if it moved)
+        static uint32_t last_match_store;
+        int match_cdb = (int)lrintf(dsp_match_get() * 100.0f);
+        if (abs(match_cdb - g_set.match_cdb) >= 25 && now - last_match_store > 600000u) {
+            last_match_store = now;
+            g_set.match_cdb = (int16_t)match_cdb;
+            settings_mark_dirty();
+        }
 
         // save changed settings once things are quiet and no audio is streaming
         if (settings_dirty() && settings_dirty_age_ms() > 3000 &&

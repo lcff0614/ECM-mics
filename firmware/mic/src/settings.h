@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "dsp.h"
 
 typedef struct {
     uint32_t magic;
@@ -11,7 +12,10 @@ typedef struct {
     int8_t   trim_hdb[2];     // per-capsule digital trim, 0.5 dB steps (-24..+24)
     int8_t   mon_mode;        // MON_OFF / MON_STEREO / MON_MONO
     int8_t   mon_level_db;    // direct monitor level, -40..+12 dB
-    uint8_t  reserved[20];
+    dsp_cfg_t dsp;            // capture DSP (v2)
+    uint8_t  pad;
+    int16_t  match_cdb;       // learned A/B match, 0.01 dB (v2)
+    uint8_t  reserved[6];
     uint32_t crc;
 } settings_t;
 
