@@ -19,6 +19,7 @@ add_executable(ecm_mic
     src/usb_audio.c
     src/usb_descriptors.c
     src/usb_log.c
+    src/crash.c
     src/quirk_os_guessing.c
 )
 
@@ -34,13 +35,15 @@ target_link_libraries(ecm_mic
     hardware_i2c
     hardware_flash
     hardware_clocks
+    hardware_watchdog
+    hardware_irq
     tinyusb_device
 )
 
 target_compile_options(ecm_mic PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 pico_set_program_name(ecm_mic "ECM Desktop Mic")
-pico_set_program_version(ecm_mic "1.6")
+pico_set_program_version(ecm_mic "1.7")
 
 pico_enable_stdio_usb(ecm_mic 0)
 pico_enable_stdio_uart(ecm_mic 0)

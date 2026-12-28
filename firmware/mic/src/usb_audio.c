@@ -4,6 +4,7 @@
 #include "usb_audio.h"
 #include "audio_io.h"
 #include "usb_log.h"
+#include "crash.h"
 
 static const uint32_t sample_rates[] = { 48000, 96000 };
 #define N_RATES TU_ARRAY_SIZE(sample_rates)
@@ -117,6 +118,8 @@ void usb_audio_task(void) {
 /* Interface (alt setting) callbacks                                    */
 /* ------------------------------------------------------------------ */
 static void set_alt(uint8_t itf, uint8_t alt) {
+    uint32_t st = g_stage;
+    g_stage = ST_CB_ALT;
     ulog(UEV_ALT, itf, alt, 0, 0);
     if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
         mic_alt = alt;
@@ -126,6 +129,7 @@ static void set_alt(uint8_t itf, uint8_t alt) {
         spk_primed = false;
         play_flush();
     }
+    g_stage = st;
 }
 
 bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
@@ -258,6 +262,8 @@ static bool fu_set(audio_control_request_t const *req, uint8_t const *buf, bool 
 bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
     audio_control_request_t const *req = (audio_control_request_t const *)p_request;
     bool ok;
+    uint32_t st = g_stage;
+    g_stage = ST_CB_REQ;
     switch (req->bEntityID) {
     case UAC2_ENTITY_CLOCK:            ok = clock_get(rhport, req); break;
     case UAC2_ENTITY_SPK_FEATURE_UNIT: ok = fu_get(rhport, req, true); break;
@@ -265,6 +271,7 @@ bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
     default: ok = false; break;
     }
     if (!ok) ulog(UEV_REQ_STALL, req->bEntityID, req->bControlSelector, req->bRequest, 0);
+    g_stage = st;
     return ok;
 }
 
@@ -272,6 +279,8 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
     (void)rhport;
     audio_control_request_t const *req = (audio_control_request_t const *)p_request;
     bool ok;
+    uint32_t st = g_stage;
+    g_stage = ST_CB_REQ;
     switch (req->bEntityID) {
     case UAC2_ENTITY_CLOCK:            ok = clock_set(req, buf); break;
     case UAC2_ENTITY_SPK_FEATURE_UNIT: ok = fu_set(req, buf, true); break;
@@ -279,5 +288,6 @@ bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p
     default: ok = false; break;
     }
     if (!ok) ulog(UEV_REQ_STALL, req->bEntityID, req->bControlSelector, (uint8_t)(0x80 | req->bRequest), 0);
+    g_stage = st;
     return ok;
 }

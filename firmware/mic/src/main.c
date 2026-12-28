@@ -31,9 +31,10 @@
 #include "usb_audio.h"
 #include "settings.h"
 #include "usb_log.h"
+#include "crash.h"
 #include "usb_descriptors.h"
 
-#define FW_VERSION "1.6"
+#define FW_VERSION "1.7"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -43,8 +44,11 @@ static bool g_adc_ok, g_amp_ok;
 /* ------------------------------------------------------------------ */
 /* Console over USB CDC                                                 */
 /* ------------------------------------------------------------------ */
+static uint32_t cdc_blocked_until;   // after a timed-out write, stop waiting on the console for 1 s
+
 static void cprintf(const char *fmt, ...) {
     if (!tud_cdc_connected()) return;
+    if ((int32_t)(cdc_blocked_until - to_ms_since_boot(get_absolute_time())) > 0) return;
     char buf[256];
     va_list ap;
     va_start(ap, fmt);
@@ -53,6 +57,8 @@ static void cprintf(const char *fmt, ...) {
     if (n <= 0) return;
     if (n > (int)sizeof buf - 1) n = sizeof buf - 1;
     int off = 0;
+    uint32_t st = g_stage;
+    g_stage = ST_CPRINTF;
     absolute_time_t t = make_timeout_time_ms(50);
     while (off < n && !time_reached(t)) {
         uint32_t w = tud_cdc_write(buf + off, (uint32_t)(n - off));
@@ -60,6 +66,8 @@ static void cprintf(const char *fmt, ...) {
         if (off < n) { tud_cdc_write_flush(); tud_task(); }
     }
     tud_cdc_write_flush();
+    if (off < n) cdc_blocked_until = to_ms_since_boot(get_absolute_time()) + 1000;   // terminal not reading
+    g_stage = st;
 }
 
 /* ------------------------------------------------------------------ */
@@ -88,6 +96,7 @@ static int8_t enc_acc;
 static bool input_poll_cb(repeating_timer_t *t) {
     (void)t;
     poll_ticks++;
+    crash_tick_1ms();
     static const int8_t qdec[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
     uint8_t ab = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
     int8_t q = qdec[(enc_state << 2) | ab];
@@ -384,6 +393,9 @@ static void print_event(const usb_evt_t *e) {
     case UEV_RATE_APPLY:
         cprintf("[USB %s] I2S/ADC switched to %ld Hz (took %u ms)\r\n", t, (long)e->v, e->a);
         break;
+    case UEV_REBOOT:
+        cprintf("[USB ------] ===== board restarted by the watchdog (hang or crash); times restart from 0 =====\r\n");
+        break;
     case UEV_FEEDBACK:
         cprintf("[USB %s] headphone feedback set up for alt %u at %ld Hz\r\n", t, e->a, (long)e->v);
         break;
@@ -408,6 +420,7 @@ static void print_help(void) {
     cprintf("  u  mute mic on/off\r\n");
     cprintf("  k  live button/knob/LED diagnostics on/off   t  LED colour test\r\n");
     cprintf("  e  live USB event log on/off   E  print the last 256 USB events\r\n");
+    cprintf("  c  report of the last hang / crash (if the watchdog restarted the board)\r\n");
     cprintf("  w  save settings now          R  reset settings to defaults\r\n");
     cprintf("  b  reboot to BOOTSEL (firmware update)\r\n");
 }
@@ -448,7 +461,8 @@ static void console_task(uint32_t now) {
     bool conn = tud_cdc_connected();
     if (conn && !was_connected) {
         print_help();
-        cprintf("%lu USB events recorded since power-up (E = show, e = live)\r\n", (unsigned long)ulog_count());
+        cprintf("%lu USB events recorded (E = show, e = live)\r\n", (unsigned long)ulog_count());
+        if (crash_have_report()) crash_print(cprintf);
     }
     if (live_usb) {
         usb_evt_t ev;
@@ -539,6 +553,10 @@ static void console_task(uint32_t now) {
             cprintf("live USB event log %s\r\n", live_usb ? "on" : "off");
             changed = false;
             break;
+        case 'c':
+            crash_print(cprintf);
+            changed = false;
+            break;
         case 'E': {
             uint32_t n = ulog_count();
             uint32_t first = n > USB_LOG_LEN ? n - USB_LOG_LEN : 0;
@@ -546,6 +564,7 @@ static void console_task(uint32_t now) {
             usb_evt_t ev;
             for (uint32_t i = first; i < n; i++) {
                 if (ulog_get(i, &ev)) print_event(&ev);
+                crash_heartbeat();
                 tud_task();
             }
             cprintf("--- end ---\r\n");
@@ -565,7 +584,7 @@ static void console_task(uint32_t now) {
                 cprintf("LED %s\r\n", seq[i].n);
                 led_set(seq[i].r, seq[i].g, seq[i].b);
                 absolute_time_t until = make_timeout_time_ms(600);
-                while (!time_reached(until)) { tud_task(); usb_audio_task(); }
+                while (!time_reached(until)) { crash_heartbeat(); tud_task(); usb_audio_task(); }
             }
             changed = false;
             break;
@@ -600,6 +619,8 @@ static void console_task(uint32_t now) {
 /* main                                                                 */
 /* ------------------------------------------------------------------ */
 int main(void) {
+    crash_init();
+    ulog_init(crash_have_report());
     set_sys_clock_pll(SYS_VCO_HZ, 5, 5);
 
     const uint leds[3] = { PIN_LED_R, PIN_LED_G, PIN_LED_B };
@@ -654,8 +675,16 @@ int main(void) {
     static repeating_timer_t poll_timer;
     add_repeating_timer_ms(-1, input_poll_cb, NULL, &poll_timer);
 
+    if (crash_have_report()) {                   // 3 yellow blinks: the last run hung or crashed
+        for (int i = 0; i < 3; i++) { led_set(true, true, false); sleep_ms(150); led_set(false, false, false); sleep_ms(150); }
+    }
+    crash_start_watchdog();
+
     for (;;) {
+        crash_heartbeat();
+        g_stage = ST_TUD_TASK;
         tud_task();
+        g_stage = ST_PUMP;
         usb_audio_task();
 
         uint32_t fs;
@@ -665,19 +694,24 @@ int main(void) {
             uint32_t dt = to_ms_since_boot(get_absolute_time()) - t0;
             ulog(UEV_RATE_APPLY, (uint8_t)(dt > 255 ? 255 : dt), 0, 0, (int32_t)fs);
         }
+        g_stage = ST_CTRL;
         if (usb_audio_take_ctrl_change()) {
             apply_mic_volume();
             apply_spk_volume();
         }
 
         uint32_t now = to_ms_since_boot(get_absolute_time());
+        g_stage = ST_LEVELS;
         levels_task(now);
+        g_stage = ST_UI;
         ui_task(now);
+        g_stage = ST_CONSOLE;
         console_task(now);
 
         // save changed settings once things are quiet and no audio is streaming
         if (settings_dirty() && settings_dirty_age_ms() > 3000 &&
             !usb_audio_mic_alt() && !usb_audio_spk_alt()) {
+            g_stage = ST_SAVE;
             settings_save();
         }
     }

@@ -1,5 +1,6 @@
 #include "audio_io.h"
 #include "board_pins.h"
+#include "crash.h"
 
 #include "pico/stdlib.h"
 #include "pico/multicore.h"
@@ -71,9 +72,12 @@ uint32_t play_write(const int32_t *lr, uint32_t frames) {
 }
 
 void play_flush(void) {
+    uint32_t st = g_stage;
+    g_stage = ST_CB_PLAY_FLUSH;
     s_play_flush_req = 1;
     absolute_time_t t = make_timeout_time_ms(5);
     while (s_play_flush_req && !time_reached(t)) tight_loop_contents();
+    g_stage = st;
 }
 
 /* ------------------------------------------------------------------ */
@@ -211,15 +215,21 @@ void audio_io_init(uint32_t fs) {
 
 void audio_io_set_rate(uint32_t fs, void (*adc_off)(void), void (*adc_on)(void)) {
     if (fs == s_fs) return;
+    g_stage = ST_RATE_WAIT_HOLD;
     s_hold = 1;
     while (!s_held) tight_loop_contents();
+    g_stage = ST_RATE_ADC_OFF;
     if (adc_off) adc_off();
+    g_stage = ST_RATE_I2S_START;
     s_fs = fs;
     i2s_start(fs);
     cap_rd = cap_wr;
     play_rd = play_wr;
-    sleep_ms(5);
+    g_stage = ST_RATE_SETTLE;
+    busy_wait_ms(5);
+    g_stage = ST_RATE_ADC_ON;
     if (adc_on) adc_on();
+    g_stage = ST_RATE_WAIT_RESUME;
     s_hold = 0;
     while (s_held) tight_loop_contents();
 }
