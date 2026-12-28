@@ -31,7 +31,7 @@
 #include "usb_audio.h"
 #include "settings.h"
 
-#define FW_VERSION "1.3"
+#define FW_VERSION "1.4"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -92,15 +92,23 @@ static bool input_poll_cb(repeating_timer_t *t) {
     enc_state = ab;
     enc_count += q;                       // raw quadrature count (diagnostics)
     /* A detent is counted only when the encoder comes back to its resting A/B state after
-       (almost) a full cycle. Pressing the knob rocks it half a cycle and back, which now
-       adds up to zero instead of stepping the volume. */
-    enc_acc += q;
-    if (ab == enc_rest) {
-        if (enc_acc >= 3) enc_steps++;
-        else if (enc_acc <= -3) enc_steps--;
+       (almost) a full cycle. While the knob is pushed, and for 300 ms after it is let go,
+       the shaft rocks: count nothing and keep taking the settled position as the new rest
+       state (this also fixes a wrong rest state if the knob was held at power-up). */
+    static uint32_t quiet_until;
+    if (!gpio_get(PIN_ENC_SW)) quiet_until = poll_ticks + 300;
+    if ((int32_t)(quiet_until - poll_ticks) > 0) {
+        enc_rest = ab;
         enc_acc = 0;
-    } else if (enc_acc > 6 || enc_acc < -6) {
-        enc_acc = 0;                      // lost track (bounce); resync at the next rest
+    } else {
+        enc_acc += q;
+        if (ab == enc_rest) {
+            if (enc_acc >= 3) enc_steps++;
+            else if (enc_acc <= -3) enc_steps--;
+            enc_acc = 0;
+        } else if (enc_acc > 6 || enc_acc < -6) {
+            enc_acc = 0;                  // lost track (bounce); resync at the next rest
+        }
     }
     for (int i = 0; i < BTN_N; i++) {
         uint8_t lvl = gpio_get(btn_pin[i]);

@@ -29,7 +29,7 @@
 
 #include "i2s.pio.h"
 
-#define FW_VERSION "hwtest 1.3"
+#define FW_VERSION "hwtest 1.4"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -360,13 +360,21 @@ static bool input_poll_cb(repeating_timer_t *t) {
     if (((enc_state ^ ab) & 3) == 3) enc_errors++;          /* both lines changed */
     enc_count += qdec[idx];
     enc_state = ab;
-    enc_acc += qdec[idx];                                    /* detent = back at rest state */
-    if (ab == enc_rest) {
-        if (enc_acc >= 3) enc_steps++;
-        else if (enc_acc <= -3) enc_steps--;
+    static uint32_t ticks, quiet_until;                     /* ignore rocking while pushed */
+    ticks++;
+    if (!gpio_get(PIN_ENC_SW)) quiet_until = ticks + 300;
+    if ((int32_t)(quiet_until - ticks) > 0) {
+        enc_rest = ab;
         enc_acc = 0;
-    } else if (enc_acc > 6 || enc_acc < -6) {
-        enc_acc = 0;
+    } else {
+        enc_acc += qdec[idx];                                /* detent = back at rest state */
+        if (ab == enc_rest) {
+            if (enc_acc >= 3) enc_steps++;
+            else if (enc_acc <= -3) enc_steps--;
+            enc_acc = 0;
+        } else if (enc_acc > 6 || enc_acc < -6) {
+            enc_acc = 0;
+        }
     }
 
     for (int i = 0; i < 3; i++) {
