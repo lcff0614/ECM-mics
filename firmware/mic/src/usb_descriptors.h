@@ -19,6 +19,13 @@ enum {
     ITF_NUM_TOTAL
 };
 
+#define EPNUM_AUDIO_IN    0x81
+#define EPNUM_AUDIO_OUT   0x01
+#define EPNUM_AUDIO_FB    0x82
+#define EPNUM_CDC_NOTIF   0x83
+#define EPNUM_CDC_OUT     0x04
+#define EPNUM_CDC_IN      0x84
+
 #define AUDIO_MAX_RATE      96000
 #define AUDIO_N_CHANNELS    2
 // alt 1 = 16-bit in 2-byte subslots, alt 2 = 24-bit in 3-byte subslots

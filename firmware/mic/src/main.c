@@ -34,7 +34,7 @@
 #include "crash.h"
 #include "usb_descriptors.h"
 
-#define FW_VERSION "1.7"
+#define FW_VERSION "1.8"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u

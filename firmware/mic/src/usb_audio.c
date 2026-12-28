@@ -5,6 +5,8 @@
 #include "audio_io.h"
 #include "usb_log.h"
 #include "crash.h"
+#include "hardware/structs/usb.h"
+#include "hardware/sync.h"
 
 static const uint32_t sample_rates[] = { 48000, 96000 };
 #define N_RATES TU_ARRAY_SIZE(sample_rates)
@@ -138,10 +140,28 @@ bool tud_audio_set_itf_cb(uint8_t rhport, tusb_control_request_t const *p_reques
     return true;
 }
 
+/* Work-around for TinyUSB on RP2040/RP2350 (TUP_DCD_EDPT_ISO_ALLOC): when a stream stops,
+   the isochronous endpoints are not closed, so a buffer that was armed for the host stays
+   marked AVAILABLE in the USB controller. When the stream starts again, the driver arms the
+   buffer once more and the DCD panics ("ep 81 was already available") -> HardFault.
+   FL Studio's ASIO open (start, stop, set rate, start) triggers this every time.
+   Disarm the stream's endpoints in hardware as soon as the stream stops. */
+static void iso_ep_disarm(uint8_t itf) {
+    uint32_t irq = save_and_disable_interrupts();
+    if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
+        usb_dpram->ep_buf_ctrl[EPNUM_AUDIO_IN & 0x0F].in = 0;
+    } else if (itf == ITF_NUM_AUDIO_STREAMING_SPK) {
+        usb_dpram->ep_buf_ctrl[EPNUM_AUDIO_OUT & 0x0F].out = 0;
+        usb_dpram->ep_buf_ctrl[EPNUM_AUDIO_FB & 0x0F].in = 0;
+    }
+    restore_interrupts(irq);
+}
+
 bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
     (void)rhport;
     uint8_t itf = tu_u16_low(tu_le16toh(p_request->wIndex));
     uint8_t alt = tu_u16_low(tu_le16toh(p_request->wValue));
+    iso_ep_disarm(itf);
     if (alt == 0) set_alt(itf, 0);
     return true;
 }

@@ -32,12 +32,6 @@ uint8_t const *tud_descriptor_device_cb(void) {
 
 #define CONFIG_TOTAL_LEN (TUD_CONFIG_DESC_LEN + TUD_AUDIO_ECM_DESC_LEN + TUD_CDC_DESC_LEN)
 
-#define EPNUM_AUDIO_IN    0x81
-#define EPNUM_AUDIO_OUT   0x01
-#define EPNUM_AUDIO_FB    0x82
-#define EPNUM_CDC_NOTIF   0x83
-#define EPNUM_CDC_OUT     0x04
-#define EPNUM_CDC_IN      0x84
 
 // Windows / Linux: 4-byte (16.16) feedback
 static uint8_t const desc_configuration_default[] = {
