@@ -11,6 +11,7 @@
  *   knob push    knob switches to mic gain for 5 s (LED blue), push again to leave
  *   MUTE         mute microphone (LED red)
  *   MODE         direct monitor: off -> stereo -> mono
+ *   MUTE + MODE  hold both 5 s: reboot into BOOTSEL for a firmware update
  *
  * SPDX-License-Identifier: BSD-3-Clause
  */
@@ -30,7 +31,7 @@
 #include "usb_audio.h"
 #include "settings.h"
 
-#define FW_VERSION "1.0"
+#define FW_VERSION "1.1"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -73,8 +74,9 @@ static void led_set(bool r, bool g, bool b) {
 /* ------------------------------------------------------------------ */
 enum { BTN_ENC = 0, BTN_MUTE, BTN_MODE, BTN_N };
 static const uint btn_pin[BTN_N] = { PIN_ENC_SW, PIN_BTN_MUTE, PIN_BTN_MODE };
-static uint8_t btn_stable[BTN_N] = { 1, 1, 1 }, btn_cnt[BTN_N];
-static volatile uint32_t btn_press[BTN_N];
+static volatile uint8_t btn_stable[BTN_N] = { 1, 1, 1 };
+static uint8_t btn_cnt[BTN_N];
+static volatile uint32_t btn_press[BTN_N], btn_release[BTN_N];
 static volatile int32_t enc_count;
 static uint8_t enc_state;
 #define ENC_COUNTS_PER_DETENT 4
@@ -91,7 +93,7 @@ static bool input_poll_cb(repeating_timer_t *t) {
             if (++btn_cnt[i] >= 20) {
                 btn_stable[i] = lvl;
                 btn_cnt[i] = 0;
-                if (!lvl) btn_press[i]++;
+                if (!lvl) btn_press[i]++; else btn_release[i]++;
             }
         } else {
             btn_cnt[i] = 0;
@@ -174,6 +176,19 @@ static void levels_task(uint32_t now) {
 /* UI                                                                   */
 /* ------------------------------------------------------------------ */
 static const char *mon_name[MON_COUNT] = { "off", "stereo", "mono" };
+
+#define BOOTSEL_HOLD_MS 5000
+static uint32_t bootsel_countdown;
+
+static void enter_bootsel(void) {
+    cprintf("[BOOT] rebooting to BOOTSEL (RP2350 USB drive)\r\n");
+    if (g_amp_ok) amp_set(g_set.hp_vol, true);   // no pop in the headphones
+    gpio_put(PIN_XSMT, 0);
+    if (settings_dirty()) settings_save();
+    led_set(true, true, true);
+    sleep_ms(200);
+    reset_usb_boot(0, 0);
+}
 static bool knob_gain_mode;
 static uint32_t knob_gain_until, mode_flash_until;
 
@@ -181,18 +196,38 @@ static void ui_task(uint32_t now) {
     static uint32_t seen[BTN_N];
     static int32_t last_det;
 
-    if (seen[BTN_MUTE] != btn_press[BTN_MUTE]) {
-        seen[BTN_MUTE] = btn_press[BTN_MUTE];
-        g_actl.mic_mute = !g_actl.mic_mute;
-        cprintf("[MUTE] mic %s\r\n", g_actl.mic_mute ? "muted" : "live");
+    /* MUTE + MODE held together for 5 s -> reboot into BOOTSEL (firmware update).
+       MUTE and MODE act on release, so pressing both never toggles anything. */
+    static bool combo, combo_used;
+    static uint32_t combo_start;
+    bool mute_down = !btn_stable[BTN_MUTE], mode_down = !btn_stable[BTN_MODE];
+    if (mute_down && mode_down) {
+        if (!combo) { combo = true; combo_used = true; combo_start = now; }
+        uint32_t held = now - combo_start;
+        if (held >= BOOTSEL_HOLD_MS) enter_bootsel();
+        bootsel_countdown = held;
+    } else {
+        combo = false;
+        bootsel_countdown = 0;
+        if (!mute_down && !mode_down) combo_used = false;
     }
-    if (seen[BTN_MODE] != btn_press[BTN_MODE]) {
-        seen[BTN_MODE] = btn_press[BTN_MODE];
-        g_set.mon_mode = (int8_t)((g_set.mon_mode + 1) % MON_COUNT);
-        apply_monitor();
-        settings_mark_dirty();
-        mode_flash_until = now + 800;
-        cprintf("[MON] direct monitor %s\r\n", mon_name[g_set.mon_mode]);
+
+    if (seen[BTN_MUTE] != btn_release[BTN_MUTE]) {
+        seen[BTN_MUTE] = btn_release[BTN_MUTE];
+        if (!combo_used && !mode_down) {
+            g_actl.mic_mute = !g_actl.mic_mute;
+            cprintf("[MUTE] mic %s\r\n", g_actl.mic_mute ? "muted" : "live");
+        }
+    }
+    if (seen[BTN_MODE] != btn_release[BTN_MODE]) {
+        seen[BTN_MODE] = btn_release[BTN_MODE];
+        if (!combo_used && !mute_down) {
+            g_set.mon_mode = (int8_t)((g_set.mon_mode + 1) % MON_COUNT);
+            apply_monitor();
+            settings_mark_dirty();
+            mode_flash_until = now + 800;
+            cprintf("[MON] direct monitor %s\r\n", mon_name[g_set.mon_mode]);
+        }
     }
     if (seen[BTN_ENC] != btn_press[BTN_ENC]) {
         seen[BTN_ENC] = btn_press[BTN_ENC];
@@ -224,7 +259,11 @@ static void ui_task(uint32_t now) {
     }
 
     /* LED, highest priority first */
-    if (!g_adc_ok || !g_amp_ok) {                       // hardware fault: fast red blink
+    if (bootsel_countdown >= 1000) {                    // both buttons held: magenta, blinking faster
+        uint32_t period = bootsel_countdown > 3500 ? 100 : bootsel_countdown > 2000 ? 200 : 400;
+        bool on = (now / period) & 1;
+        led_set(on, false, on);
+    } else if (!g_adc_ok || !g_amp_ok) {                       // hardware fault: fast red blink
         led_set((now / 100) & 1, false, false);
     } else if (g_actl.mic_mute) {
         led_set(true, false, false);
@@ -361,9 +400,7 @@ static void console_task(uint32_t now) {
             cprintf("settings reset to defaults (press w to save)\r\n");
             break;
         case 'b':
-            cprintf("rebooting to BOOTSEL...\r\n");
-            sleep_ms(100);
-            reset_usb_boot(0, 0);
+            enter_bootsel();
             break;
         default:
             changed = false;

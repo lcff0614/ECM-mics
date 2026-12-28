@@ -29,7 +29,7 @@
 
 #include "i2s.pio.h"
 
-#define FW_VERSION "hwtest 1.1"
+#define FW_VERSION "hwtest 1.2"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -100,6 +100,7 @@ typedef struct {
 static audio_stats_t g_stats;
 
 static uint32_t g_fs = 48000;
+static uint32_t g_bootsel_hold;       /* ms that MUTE + MODE have been held together */
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                        */
@@ -539,6 +540,7 @@ static void print_menu(void) {
     printf("  g  monitor digital gain +6 dB (cycles 0..24 dB)\n");
     printf("  f  sample rate 48k / 96k        b  reboot to BOOTSEL (USB drive)\n");
     printf("Buttons: MODE = next mode, MUTE = mute, encoder = volume, push = ADC gain\n");
+    printf("Hold MUTE + MODE for 5 s = reboot to BOOTSEL (firmware update)\n");
     printf("Volume %d/63%s, ADC gain %d dB, monitor +%d dB\n", g_hp_vol,
            g_hp_mute ? " (MUTED)" : "", g_adc_gain_db, 6 * g_mon_gain_shift);
 }
@@ -556,6 +558,7 @@ static void update_mode_led(void) {
     uint32_t now = to_ms_since_boot(get_absolute_time());
     if (now - last < 50) return;
     last = now;
+    if (g_bootsel_hold >= 1000) return;          /* handle_inputs drives the LED */
     if (g_hp_mute) { led_set(true, false, false); return; }
     switch (g_mode) {
     case MODE_MONITOR: led_set(false, true, false); break;
@@ -578,22 +581,49 @@ static void update_mode_led(void) {
     }
 }
 
+#define BOOTSEL_HOLD_MS 5000
+
+static void enter_bootsel(void) {
+    printf("[BOOT] rebooting to BOOTSEL (RP2350 USB drive)\n");
+    if (g_amp_ok) i2c_wr(TPA6130_ADDR, 0x02, 0xC0);   /* mute amp: no pop */
+    gpio_put(PIN_XSMT, 0);
+    led_set(true, true, true);
+    sleep_ms(200);
+    reset_usb_boot(0, 0);
+}
+
 static void handle_inputs(bool verbose) {
     static uint32_t seen_press[3], seen_release[3];
     static int32_t last_detent;
+    static bool combo, combo_used;
+    static uint32_t combo_start;
+
+    /* MUTE + MODE held 5 s -> BOOTSEL. MUTE/MODE act on release so the combo toggles nothing. */
+    uint32_t now = to_ms_since_boot(get_absolute_time());
+    bool mute_down = !buttons[1].stable, mode_down = !buttons[2].stable;
+    if (mute_down && mode_down) {
+        if (!combo) {
+            combo = true; combo_used = true; combo_start = now;
+            printf("[BOOT] keep holding MUTE + MODE for 5 s to enter BOOTSEL\n");
+        }
+        g_bootsel_hold = now - combo_start;
+        if (g_bootsel_hold >= BOOTSEL_HOLD_MS) enter_bootsel();
+        if (g_bootsel_hold >= 1000) {
+            uint32_t period = g_bootsel_hold > 3500 ? 100 : g_bootsel_hold > 2000 ? 200 : 400;
+            bool on = (now / period) & 1;
+            led_set(on, false, on);
+        }
+    } else {
+        combo = false;
+        g_bootsel_hold = 0;
+        if (!mute_down && !mode_down) combo_used = false;
+    }
+
     for (int i = 0; i < 3; i++) {
         while (seen_press[i] != btn_press_evt[i]) {
             seen_press[i]++;
             if (verbose) printf("[BTN] %s pressed\n", buttons[i].name);
-            if (buttons[i].pin == PIN_BTN_MODE) {
-                int m = g_mode + 1;
-                if (m >= MODE_COUNT) m = MODE_MONITOR;
-                set_mode(m);
-            } else if (buttons[i].pin == PIN_BTN_MUTE) {
-                g_hp_mute = !g_hp_mute;
-                tpa_apply();
-                printf("[AMP] %s\n", g_hp_mute ? "muted" : "unmuted");
-            } else if (buttons[i].pin == PIN_ENC_SW) {
+            if (buttons[i].pin == PIN_ENC_SW) {
                 int gdb = g_adc_gain_db + 6;
                 if (gdb > 42) gdb = 0;
                 adc5120_set_gain(gdb);
@@ -603,6 +633,16 @@ static void handle_inputs(bool verbose) {
         while (seen_release[i] != btn_release_evt[i]) {
             seen_release[i]++;
             if (verbose) printf("[BTN] %s released\n", buttons[i].name);
+            if (combo_used || mute_down || mode_down) continue;
+            if (buttons[i].pin == PIN_BTN_MODE) {
+                int m = g_mode + 1;
+                if (m >= MODE_COUNT) m = MODE_MONITOR;
+                set_mode(m);
+            } else if (buttons[i].pin == PIN_BTN_MUTE) {
+                g_hp_mute = !g_hp_mute;
+                tpa_apply();
+                printf("[AMP] %s\n", g_hp_mute ? "muted" : "unmuted");
+            }
         }
     }
     int32_t cnt = enc_count;
@@ -813,9 +853,7 @@ int main(void) {
                    (unsigned long)(g_fs * 64));
             break;
         case 'b':
-            printf("Rebooting to BOOTSEL...\n");
-            sleep_ms(100);
-            reset_usb_boot(0, 0);
+            enter_bootsel();
             break;
         default: break;
         }

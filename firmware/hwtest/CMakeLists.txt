@@ -29,7 +29,7 @@ target_link_libraries(ecm_mic_hwtest
 target_compile_options(ecm_mic_hwtest PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 pico_set_program_name(ecm_mic_hwtest "ECM mic hardware test")
-pico_set_program_version(ecm_mic_hwtest "1.0")
+pico_set_program_version(ecm_mic_hwtest "1.2")
 
 pico_enable_stdio_usb(ecm_mic_hwtest 1)
 pico_enable_stdio_uart(ecm_mic_hwtest 0)
