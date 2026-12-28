@@ -31,7 +31,7 @@
 #include "usb_audio.h"
 #include "settings.h"
 
-#define FW_VERSION "1.1"
+#define FW_VERSION "1.2"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -78,11 +78,13 @@ static volatile uint8_t btn_stable[BTN_N] = { 1, 1, 1 };
 static uint8_t btn_cnt[BTN_N];
 static volatile uint32_t btn_press[BTN_N], btn_release[BTN_N];
 static volatile int32_t enc_count;
+static volatile uint32_t poll_ticks;      // 1 kHz input timer heartbeat (diagnostics)
 static uint8_t enc_state;
 #define ENC_COUNTS_PER_DETENT 4
 
 static bool input_poll_cb(repeating_timer_t *t) {
     (void)t;
+    poll_ticks++;
     static const int8_t qdec[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
     uint8_t ab = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
     enc_count += qdec[(enc_state << 2) | ab];
@@ -113,7 +115,9 @@ static void apply_mic_volume(void) {
     if (!g_adc_ok) return;
     for (int ch = 0; ch < 2; ch++) {
         bool mute = g_fu.mic_mute[0] || g_fu.mic_mute[1 + ch];
-        int half_db = (g_fu.mic_vol[0] + g_fu.mic_vol[1 + ch]) / 128 + g_set.trim_hdb[ch];
+        int host = (g_fu.mic_vol[0] + g_fu.mic_vol[1 + ch]) / 128;   // master + channel, 0.5 dB
+        if (host > 24) host = 24;                                      // never more than +12 dB total
+        int half_db = host + g_set.trim_hdb[ch];
         adc_set_dvol(ch, mute ? -1000 : half_db);
     }
 }
@@ -179,6 +183,7 @@ static const char *mon_name[MON_COUNT] = { "off", "stereo", "mono" };
 
 #define BOOTSEL_HOLD_MS 5000
 static uint32_t bootsel_countdown;
+static const char *led_reason = "";
 
 static void enter_bootsel(void) {
     cprintf("[BOOT] rebooting to BOOTSEL (RP2350 USB drive)\r\n");
@@ -263,31 +268,40 @@ static void ui_task(uint32_t now) {
         uint32_t period = bootsel_countdown > 3500 ? 100 : bootsel_countdown > 2000 ? 200 : 400;
         bool on = (now / period) & 1;
         led_set(on, false, on);
+        led_reason = "BOOTSEL countdown (magenta)";
     } else if (!g_adc_ok || !g_amp_ok) {                       // hardware fault: fast red blink
         led_set((now / 100) & 1, false, false);
+        led_reason = "codec missing (fast red blink)";
     } else if (g_actl.mic_mute) {
         led_set(true, false, false);
+        led_reason = "mic muted (red)";
     } else if ((int32_t)(mode_flash_until - now) > 0) {
         if (g_set.mon_mode == MON_OFF) led_set(true, true, true);
         else if (g_set.mon_mode == MON_STEREO) led_set(false, true, true);
         else led_set(true, false, true);
+        led_reason = "monitor mode flash";
     } else if (now - last_clip_ms < 300) {
         led_set(true, false, false);
+        led_reason = "clipping > -1 dBFS (red)";
     } else if (knob_gain_mode) {
         led_set(false, false, true);
+        led_reason = "knob = mic gain (blue)";
     } else if (now - last_hot_ms < 300) {
         led_set(true, true, false);
+        led_reason = "level > -12 dBFS (yellow)";
     } else if (!tud_mounted()) {
         led_set(false, false, (now / 500) & 1);       // standalone: slow blue blink
+        led_reason = "USB not mounted (blue blink)";
     } else {
         led_set(false, true, false);
+        led_reason = "normal (green)";
     }
 }
 
 /* ------------------------------------------------------------------ */
 /* Console commands                                                     */
 /* ------------------------------------------------------------------ */
-static bool live_meter;
+static bool live_meter, live_inputs;
 
 static void print_help(void) {
     cprintf("\r\n=== ECM Desktop Mic %s ===\r\n", FW_VERSION);
@@ -296,6 +310,7 @@ static void print_help(void) {
     cprintf("  1 2  trim capsule A -/+ 0.5 dB 3 4  trim capsule B -/+ 0.5 dB\r\n");
     cprintf("  m  direct monitor off/stereo/mono   < >  monitor level -/+ 1 dB\r\n");
     cprintf("  u  mute mic on/off\r\n");
+    cprintf("  k  live button/knob/LED diagnostics on/off   t  LED colour test\r\n");
     cprintf("  w  save settings now          R  reset settings to defaults\r\n");
     cprintf("  b  reboot to BOOTSEL (firmware update)\r\n");
 }
@@ -336,6 +351,29 @@ static void console_task(uint32_t now) {
     bool conn = tud_cdc_connected();
     if (conn && !was_connected) print_help();
     was_connected = conn;
+
+    static uint32_t last_diag, last_ticks, seen_p[BTN_N], seen_r[BTN_N];
+    if (live_inputs) {
+        static const char *bn[BTN_N] = { "ENC_SW", "MUTE", "MODE" };
+        for (int i = 0; i < BTN_N; i++) {
+            while (seen_p[i] != btn_press[i])   { seen_p[i]++; cprintf("[BTN] %s pressed\r\n", bn[i]); }
+            while (seen_r[i] != btn_release[i]) { seen_r[i]++; cprintf("[BTN] %s released\r\n", bn[i]); }
+        }
+        if (now - last_diag >= 500) {
+            uint32_t ticks = poll_ticks;
+            cprintf("raw A%d B%d SW%d MUTE%d MODE%d | debounced SW%d MUTE%d MODE%d | enc %ld | "
+                    "timer %lu Hz | knob %s | mic %s | LED: %s\r\n",
+                    gpio_get(PIN_ENC_A), gpio_get(PIN_ENC_B), gpio_get(PIN_ENC_SW),
+                    gpio_get(PIN_BTN_MUTE), gpio_get(PIN_BTN_MODE),
+                    btn_stable[BTN_ENC], btn_stable[BTN_MUTE], btn_stable[BTN_MODE],
+                    (long)enc_count, (unsigned long)((ticks - last_ticks) * 1000u / (now - last_diag)),
+                    knob_gain_mode ? "gain" : "volume", g_actl.mic_mute ? "MUTED" : "live", led_reason);
+            last_ticks = ticks;
+            last_diag = now;
+        }
+    } else {
+        for (int i = 0; i < BTN_N; i++) { seen_p[i] = btn_press[i]; seen_r[i] = btn_release[i]; }
+    }
 
     if (live_meter && now - last_meter >= 200) {
         last_meter = now;
@@ -382,6 +420,24 @@ static void console_task(uint32_t now) {
             g_set.mon_level_db = (int8_t)(v < -40 ? -40 : v > 12 ? 12 : v);
             apply_monitor();
             cprintf("monitor level %+d dB\r\n", g_set.mon_level_db);
+            break;
+        }
+        case 'k':
+            live_inputs = !live_inputs;
+            cprintf("input diagnostics %s (1 = released, 0 = pressed)\r\n", live_inputs ? "on" : "off");
+            changed = false;
+            break;
+        case 't': {
+            static const struct { bool r, g, b; const char *n; } seq[] = {
+                {1,0,0,"red"}, {0,1,0,"green"}, {0,0,1,"blue"}, {1,1,0,"yellow"},
+                {0,1,1,"cyan"}, {1,0,1,"magenta"}, {1,1,1,"white"} };
+            for (unsigned i = 0; i < sizeof seq / sizeof seq[0]; i++) {
+                cprintf("LED %s\r\n", seq[i].n);
+                led_set(seq[i].r, seq[i].g, seq[i].b);
+                absolute_time_t until = make_timeout_time_ms(600);
+                while (!time_reached(until)) { tud_task(); usb_audio_task(); }
+            }
+            changed = false;
             break;
         }
         case 'u':

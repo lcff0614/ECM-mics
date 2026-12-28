@@ -39,7 +39,7 @@ target_link_libraries(ecm_mic
 target_compile_options(ecm_mic PRIVATE -Wall -Wextra -Wno-unused-parameter)
 
 pico_set_program_name(ecm_mic "ECM Desktop Mic")
-pico_set_program_version(ecm_mic "1.1")
+pico_set_program_version(ecm_mic "1.2")
 
 pico_enable_stdio_usb(ecm_mic 0)
 pico_enable_stdio_uart(ecm_mic 0)
