@@ -3,6 +3,7 @@
 #include "usb_descriptors.h"
 #include "usb_audio.h"
 #include "audio_io.h"
+#include "usb_log.h"
 
 static const uint32_t sample_rates[] = { 48000, 96000 };
 #define N_RATES TU_ARRAY_SIZE(sample_rates)
@@ -116,6 +117,7 @@ void usb_audio_task(void) {
 /* Interface (alt setting) callbacks                                    */
 /* ------------------------------------------------------------------ */
 static void set_alt(uint8_t itf, uint8_t alt) {
+    ulog(UEV_ALT, itf, alt, 0, 0);
     if (itf == ITF_NUM_AUDIO_STREAMING_MIC) {
         mic_alt = alt;
         cap_flush();
@@ -140,7 +142,12 @@ bool tud_audio_set_itf_close_EP_cb(uint8_t rhport, tusb_control_request_t const 
     return true;
 }
 
+void tud_mount_cb(void) { ulog(UEV_MOUNT, 0, 0, 0, 0); }
+void tud_suspend_cb(bool remote_wakeup_en) { (void)remote_wakeup_en; ulog(UEV_SUSPEND, 0, 0, 0, 0); }
+void tud_resume_cb(void) { ulog(UEV_RESUME, 0, 0, 0, 0); }
+
 void tud_umount_cb(void) {
+    ulog(UEV_UMOUNT, 0, 0, 0, 0);
     mic_alt = 0;
     spk_alt = 0;
 }
@@ -148,6 +155,7 @@ void tud_umount_cb(void) {
 void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedback_params_t *feedback_param) {
     (void)func_id;
     (void)alt_itf;
+    ulog(UEV_FEEDBACK, alt_itf, 0, 0, (int32_t)cur_rate);
     feedback_param->method = AUDIO_FEEDBACK_METHOD_FIFO_COUNT;
     feedback_param->sample_freq = cur_rate;
 }
@@ -156,6 +164,7 @@ void tud_audio_feedback_params_cb(uint8_t func_id, uint8_t alt_itf, audio_feedba
 /* Entity requests                                                      */
 /* ------------------------------------------------------------------ */
 static bool clock_get(uint8_t rhport, audio_control_request_t const *req) {
+    ulog(UEV_CLK_GET, req->bControlSelector, req->bRequest, 0, (int32_t)cur_rate);
     if (req->bControlSelector == AUDIO_CS_CTRL_SAM_FREQ) {
         if (req->bRequest == AUDIO_CS_REQ_CUR) {
             audio_control_cur_4_t cur = { (int32_t)tu_htole32(cur_rate) };
@@ -184,16 +193,19 @@ static bool clock_set(audio_control_request_t const *req, uint8_t const *buf) {
     uint32_t fs = (uint32_t)((audio_control_cur_4_t const *)buf)->bCur;
     for (uint8_t i = 0; i < N_RATES; i++) {
         if (sample_rates[i] == fs) {
+            ulog(UEV_CLK_SET, 1, 0, 0, (int32_t)fs);
             cur_rate = fs;
             rate_req = true;
             return true;
         }
     }
+    ulog(UEV_CLK_SET, 0, 0, 0, (int32_t)fs);
     return false;
 }
 
 static bool fu_get(uint8_t rhport, audio_control_request_t const *req, bool spk) {
     uint8_t ch = req->bChannelNumber;
+    ulog(UEV_FU_GET, req->bEntityID, req->bControlSelector, ch, req->bRequest);
     TU_VERIFY(ch < 3);
     if (req->bControlSelector == AUDIO_FU_CTRL_MUTE && req->bRequest == AUDIO_CS_REQ_CUR) {
         audio_control_cur_1_t m = { .bCur = spk ? g_fu.spk_mute[ch] : g_fu.mic_mute[ch] };
@@ -224,6 +236,7 @@ static bool fu_set(audio_control_request_t const *req, uint8_t const *buf, bool 
     if (req->bControlSelector == AUDIO_FU_CTRL_MUTE) {
         TU_VERIFY(req->wLength == sizeof(audio_control_cur_1_t));
         int8_t m = (int8_t)((audio_control_cur_1_t const *)buf)->bCur;
+        ulog(UEV_FU_SET, req->bEntityID, req->bControlSelector, ch, m);
         if (spk) g_fu.spk_mute[ch] = m; else g_fu.mic_mute[ch] = m;
         ctrl_changed = true;
         return true;
@@ -231,6 +244,7 @@ static bool fu_set(audio_control_request_t const *req, uint8_t const *buf, bool 
     if (req->bControlSelector == AUDIO_FU_CTRL_VOLUME) {
         TU_VERIFY(req->wLength == sizeof(audio_control_cur_2_t));
         int32_t v = (int16_t)((audio_control_cur_2_t const *)buf)->bCur;
+        ulog(UEV_FU_SET, req->bEntityID, req->bControlSelector, ch, v);
         int32_t lo = spk ? SPK_VOL_MIN : MIC_VOL_MIN, hi = spk ? SPK_VOL_MAX : MIC_VOL_MAX;
         if (v < lo) v = lo;
         if (v > hi) v = hi;
@@ -243,21 +257,27 @@ static bool fu_set(audio_control_request_t const *req, uint8_t const *buf, bool 
 
 bool tud_audio_get_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request) {
     audio_control_request_t const *req = (audio_control_request_t const *)p_request;
+    bool ok;
     switch (req->bEntityID) {
-    case UAC2_ENTITY_CLOCK:            return clock_get(rhport, req);
-    case UAC2_ENTITY_SPK_FEATURE_UNIT: return fu_get(rhport, req, true);
-    case UAC2_ENTITY_MIC_FEATURE_UNIT: return fu_get(rhport, req, false);
-    default: return false;
+    case UAC2_ENTITY_CLOCK:            ok = clock_get(rhport, req); break;
+    case UAC2_ENTITY_SPK_FEATURE_UNIT: ok = fu_get(rhport, req, true); break;
+    case UAC2_ENTITY_MIC_FEATURE_UNIT: ok = fu_get(rhport, req, false); break;
+    default: ok = false; break;
     }
+    if (!ok) ulog(UEV_REQ_STALL, req->bEntityID, req->bControlSelector, req->bRequest, 0);
+    return ok;
 }
 
 bool tud_audio_set_req_entity_cb(uint8_t rhport, tusb_control_request_t const *p_request, uint8_t *buf) {
     (void)rhport;
     audio_control_request_t const *req = (audio_control_request_t const *)p_request;
+    bool ok;
     switch (req->bEntityID) {
-    case UAC2_ENTITY_CLOCK:            return clock_set(req, buf);
-    case UAC2_ENTITY_SPK_FEATURE_UNIT: return fu_set(req, buf, true);
-    case UAC2_ENTITY_MIC_FEATURE_UNIT: return fu_set(req, buf, false);
-    default: return false;
+    case UAC2_ENTITY_CLOCK:            ok = clock_set(req, buf); break;
+    case UAC2_ENTITY_SPK_FEATURE_UNIT: ok = fu_set(req, buf, true); break;
+    case UAC2_ENTITY_MIC_FEATURE_UNIT: ok = fu_set(req, buf, false); break;
+    default: ok = false; break;
     }
+    if (!ok) ulog(UEV_REQ_STALL, req->bEntityID, req->bControlSelector, (uint8_t)(0x80 | req->bRequest), 0);
+    return ok;
 }

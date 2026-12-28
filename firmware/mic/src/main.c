@@ -30,8 +30,10 @@
 #include "audio_io.h"
 #include "usb_audio.h"
 #include "settings.h"
+#include "usb_log.h"
+#include "usb_descriptors.h"
 
-#define FW_VERSION "1.5"
+#define FW_VERSION "1.6"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -321,9 +323,81 @@ static void ui_task(uint32_t now) {
 }
 
 /* ------------------------------------------------------------------ */
+/* USB event log printing                                               */
+/* ------------------------------------------------------------------ */
+static const char *entity_name(uint8_t id) {
+    switch (id) {
+    case UAC2_ENTITY_CLOCK:            return "clock";
+    case UAC2_ENTITY_SPK_FEATURE_UNIT: return "headphone-FU";
+    case UAC2_ENTITY_MIC_FEATURE_UNIT: return "mic-FU";
+    case UAC2_ENTITY_SPK_INPUT_TERMINAL:  return "headphone-IT";
+    case UAC2_ENTITY_SPK_OUTPUT_TERMINAL: return "headphone-OT";
+    case UAC2_ENTITY_MIC_INPUT_TERMINAL:  return "mic-IT";
+    case UAC2_ENTITY_MIC_OUTPUT_TERMINAL: return "mic-OT";
+    default: return "entity?";
+    }
+}
+
+static const char *req_name(uint8_t r) {
+    return (r & 0x7F) == 1 ? "CUR" : (r & 0x7F) == 2 ? "RANGE" : (r & 0x7F) == 3 ? "MEM" : "?";
+}
+
+static void print_event(const usb_evt_t *e) {
+    char t[16];
+    snprintf(t, sizeof t, "%lu.%03lu", (unsigned long)(e->ms / 1000), (unsigned long)(e->ms % 1000));
+    switch (e->type) {
+    case UEV_MOUNT:   cprintf("[USB %s] mounted (configured by host)\r\n", t); break;
+    case UEV_UMOUNT:  cprintf("[USB %s] unmounted\r\n", t); break;
+    case UEV_SUSPEND: cprintf("[USB %s] suspend\r\n", t); break;
+    case UEV_RESUME:  cprintf("[USB %s] resume\r\n", t); break;
+    case UEV_ALT: {
+        const char *itf = e->a == ITF_NUM_AUDIO_STREAMING_MIC ? "mic" :
+                          e->a == ITF_NUM_AUDIO_STREAMING_SPK ? "headphones" : "itf?";
+        const char *fmt[3] = { "stop", "start 16-bit", "start 24-bit" };
+        cprintf("[USB %s] %s stream: alt %u = %s\r\n", t, itf, e->b, e->b < 3 ? fmt[e->b] : "?");
+        break;
+    }
+    case UEV_CLK_GET:
+        cprintf("[USB %s] host GET clock %s %s (current %ld Hz)\r\n", t,
+                e->a == AUDIO_CS_CTRL_SAM_FREQ ? "sample-rate" : e->a == AUDIO_CS_CTRL_CLK_VALID ? "valid" : "ctrl?",
+                req_name(e->b), (long)e->v);
+        break;
+    case UEV_CLK_SET:
+        cprintf("[USB %s] host SET sample rate %ld Hz -> %s\r\n", t, (long)e->v,
+                e->a ? "accepted" : "REJECTED (not 48000/96000)");
+        break;
+    case UEV_FU_GET:
+        cprintf("[USB %s] host GET %s %s ch%u %s\r\n", t, entity_name(e->a),
+                e->b == AUDIO_FU_CTRL_MUTE ? "mute" : e->b == AUDIO_FU_CTRL_VOLUME ? "volume" : "ctrl?",
+                e->c, req_name((uint8_t)e->v));
+        break;
+    case UEV_FU_SET:
+        if (e->b == AUDIO_FU_CTRL_VOLUME)
+            cprintf("[USB %s] host SET %s volume ch%u = %+.1f dB\r\n", t, entity_name(e->a), e->c, e->v / 256.0);
+        else
+            cprintf("[USB %s] host SET %s mute ch%u = %ld\r\n", t, entity_name(e->a), e->c, (long)e->v);
+        break;
+    case UEV_REQ_STALL:
+        cprintf("[USB %s] STALL: %s %s ctrl %u %s (not supported)\r\n", t, (e->c & 0x80) ? "SET" : "GET",
+                entity_name(e->a), e->b, req_name(e->c));
+        break;
+    case UEV_RATE_APPLY:
+        cprintf("[USB %s] I2S/ADC switched to %ld Hz (took %u ms)\r\n", t, (long)e->v, e->a);
+        break;
+    case UEV_FEEDBACK:
+        cprintf("[USB %s] headphone feedback set up for alt %u at %ld Hz\r\n", t, e->a, (long)e->v);
+        break;
+    default:
+        cprintf("[USB %s] event %u (%u %u %u %ld)\r\n", t, e->type, e->a, e->b, e->c, (long)e->v);
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
 /* Console commands                                                     */
 /* ------------------------------------------------------------------ */
-static bool live_meter, live_inputs;
+static bool live_meter, live_inputs, live_usb;
+static uint32_t usb_log_seen;
 
 static void print_help(void) {
     cprintf("\r\n=== ECM Desktop Mic %s ===\r\n", FW_VERSION);
@@ -333,6 +407,7 @@ static void print_help(void) {
     cprintf("  m  direct monitor off/stereo/mono   < >  monitor level -/+ 1 dB\r\n");
     cprintf("  u  mute mic on/off\r\n");
     cprintf("  k  live button/knob/LED diagnostics on/off   t  LED colour test\r\n");
+    cprintf("  e  live USB event log on/off   E  print the last 256 USB events\r\n");
     cprintf("  w  save settings now          R  reset settings to defaults\r\n");
     cprintf("  b  reboot to BOOTSEL (firmware update)\r\n");
 }
@@ -371,7 +446,21 @@ static void console_task(uint32_t now) {
     static bool was_connected;
     static uint32_t last_meter;
     bool conn = tud_cdc_connected();
-    if (conn && !was_connected) print_help();
+    if (conn && !was_connected) {
+        print_help();
+        cprintf("%lu USB events recorded since power-up (E = show, e = live)\r\n", (unsigned long)ulog_count());
+    }
+    if (live_usb) {
+        usb_evt_t ev;
+        uint32_t n = ulog_count();
+        if (n - usb_log_seen > USB_LOG_LEN) usb_log_seen = n - USB_LOG_LEN;
+        int printed = 0;
+        while (usb_log_seen < n && printed < 16) {          // a few per loop, keep USB serviced
+            if (ulog_get(usb_log_seen, &ev)) print_event(&ev);
+            usb_log_seen++;
+            printed++;
+        }
+    }
     was_connected = conn;
 
     static uint32_t last_diag, last_ticks, seen_p[BTN_N], seen_r[BTN_N];
@@ -442,6 +531,25 @@ static void console_task(uint32_t now) {
             g_set.mon_level_db = (int8_t)(v < -40 ? -40 : v > 12 ? 12 : v);
             apply_monitor();
             cprintf("monitor level %+d dB\r\n", g_set.mon_level_db);
+            break;
+        }
+        case 'e':
+            live_usb = !live_usb;
+            usb_log_seen = ulog_count();
+            cprintf("live USB event log %s\r\n", live_usb ? "on" : "off");
+            changed = false;
+            break;
+        case 'E': {
+            uint32_t n = ulog_count();
+            uint32_t first = n > USB_LOG_LEN ? n - USB_LOG_LEN : 0;
+            cprintf("--- last %lu of %lu USB events ---\r\n", (unsigned long)(n - first), (unsigned long)n);
+            usb_evt_t ev;
+            for (uint32_t i = first; i < n; i++) {
+                if (ulog_get(i, &ev)) print_event(&ev);
+                tud_task();
+            }
+            cprintf("--- end ---\r\n");
+            changed = false;
             break;
         }
         case 'k':
@@ -552,7 +660,10 @@ int main(void) {
 
         uint32_t fs;
         if (usb_audio_take_rate_request(&fs) && fs != audio_io_rate()) {
+            uint32_t t0 = to_ms_since_boot(get_absolute_time());
             audio_io_set_rate(fs, adc_off_cb, adc_on_cb);
+            uint32_t dt = to_ms_since_boot(get_absolute_time()) - t0;
+            ulog(UEV_RATE_APPLY, (uint8_t)(dt > 255 ? 255 : dt), 0, 0, (int32_t)fs);
         }
         if (usb_audio_take_ctrl_change()) {
             apply_mic_volume();
