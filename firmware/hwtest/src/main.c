@@ -29,7 +29,7 @@
 
 #include "i2s.pio.h"
 
-#define FW_VERSION "hwtest 1.4"
+#define FW_VERSION "hwtest 1.5"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -367,10 +367,10 @@ static bool input_poll_cb(repeating_timer_t *t) {
         enc_rest = ab;
         enc_acc = 0;
     } else {
-        enc_acc += qdec[idx];                                /* detent = back at rest state */
-        if (ab == enc_rest) {
-            if (enc_acc >= 3) enc_steps++;
-            else if (enc_acc <= -3) enc_steps--;
+        enc_acc += qdec[idx];                     /* detents at rest state and its complement */
+        if (ab == enc_rest || ab == (enc_rest ^ 3u)) {
+            if (enc_acc >= 2) enc_steps++;
+            else if (enc_acc <= -2) enc_steps--;
             enc_acc = 0;
         } else if (enc_acc > 6 || enc_acc < -6) {
             enc_acc = 0;

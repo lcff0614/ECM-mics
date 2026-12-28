@@ -31,7 +31,7 @@
 #include "usb_audio.h"
 #include "settings.h"
 
-#define FW_VERSION "1.4"
+#define FW_VERSION "1.5"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -102,9 +102,11 @@ static bool input_poll_cb(repeating_timer_t *t) {
         enc_acc = 0;
     } else {
         enc_acc += q;
-        if (ab == enc_rest) {
-            if (enc_acc >= 3) enc_steps++;
-            else if (enc_acc <= -3) enc_steps--;
+        /* This encoder (EC11 type) clicks every half quadrature cycle: it rests both at the
+           power-up state and at its complement (A0B1 and A1B0), 2 counts per detent. */
+        if (ab == enc_rest || ab == (enc_rest ^ 3u)) {
+            if (enc_acc >= 2) enc_steps++;
+            else if (enc_acc <= -2) enc_steps--;
             enc_acc = 0;
         } else if (enc_acc > 6 || enc_acc < -6) {
             enc_acc = 0;                  // lost track (bounce); resync at the next rest
