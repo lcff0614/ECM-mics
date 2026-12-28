@@ -29,7 +29,7 @@
 
 #include "i2s.pio.h"
 
-#define FW_VERSION "hwtest 1.2"
+#define FW_VERSION "hwtest 1.3"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -348,7 +348,9 @@ static button_t buttons[3] = {
 static volatile uint32_t btn_press_evt[3], btn_release_evt[3];
 static volatile int32_t  enc_count;
 static volatile uint32_t enc_errors;
-static uint8_t enc_state;
+static volatile int32_t  enc_steps;
+static uint8_t enc_state, enc_rest;
+static int8_t enc_acc;
 
 static bool input_poll_cb(repeating_timer_t *t) {
     (void)t;
@@ -358,6 +360,14 @@ static bool input_poll_cb(repeating_timer_t *t) {
     if (((enc_state ^ ab) & 3) == 3) enc_errors++;          /* both lines changed */
     enc_count += qdec[idx];
     enc_state = ab;
+    enc_acc += qdec[idx];                                    /* detent = back at rest state */
+    if (ab == enc_rest) {
+        if (enc_acc >= 3) enc_steps++;
+        else if (enc_acc <= -3) enc_steps--;
+        enc_acc = 0;
+    } else if (enc_acc > 6 || enc_acc < -6) {
+        enc_acc = 0;
+    }
 
     for (int i = 0; i < 3; i++) {
         uint8_t lvl = gpio_get(buttons[i].pin);
@@ -646,8 +656,8 @@ static void handle_inputs(bool verbose) {
         }
     }
     int32_t cnt = enc_count;
-    int32_t det = cnt >= 0 ? cnt / ENC_COUNTS_PER_DETENT
-                           : -((-cnt + ENC_COUNTS_PER_DETENT - 1) / ENC_COUNTS_PER_DETENT);
+    int32_t det = enc_steps;
+    if (!buttons[0].stable) last_detent = det;              /* ignore turns while the knob is held */
     if (det != last_detent) {
         int d = (int)(det - last_detent);
         last_detent = det;
@@ -750,6 +760,7 @@ int main(void) {
         gpio_disable_pulls(ins[i]);
     }
     enc_state = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
+    enc_rest = enc_state;
 
     gpio_init(PIN_XSMT);
     gpio_put(PIN_XSMT, 0);                    /* DAC muted until clocks run */

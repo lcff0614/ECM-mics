@@ -31,7 +31,7 @@
 #include "usb_audio.h"
 #include "settings.h"
 
-#define FW_VERSION "1.2"
+#define FW_VERSION "1.3"
 
 /* 61.44 MHz = 1536 MHz / 5 / 5: exact integer I2S clocks for 48 kHz and 96 kHz */
 #define SYS_VCO_HZ 1536000000u
@@ -79,16 +79,29 @@ static uint8_t btn_cnt[BTN_N];
 static volatile uint32_t btn_press[BTN_N], btn_release[BTN_N];
 static volatile int32_t enc_count;
 static volatile uint32_t poll_ticks;      // 1 kHz input timer heartbeat (diagnostics)
-static uint8_t enc_state;
-#define ENC_COUNTS_PER_DETENT 4
+static volatile int32_t enc_steps;       // one per detent
+static uint8_t enc_state, enc_rest;
+static int8_t enc_acc;
 
 static bool input_poll_cb(repeating_timer_t *t) {
     (void)t;
     poll_ticks++;
     static const int8_t qdec[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
     uint8_t ab = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
-    enc_count += qdec[(enc_state << 2) | ab];
+    int8_t q = qdec[(enc_state << 2) | ab];
     enc_state = ab;
+    enc_count += q;                       // raw quadrature count (diagnostics)
+    /* A detent is counted only when the encoder comes back to its resting A/B state after
+       (almost) a full cycle. Pressing the knob rocks it half a cycle and back, which now
+       adds up to zero instead of stepping the volume. */
+    enc_acc += q;
+    if (ab == enc_rest) {
+        if (enc_acc >= 3) enc_steps++;
+        else if (enc_acc <= -3) enc_steps--;
+        enc_acc = 0;
+    } else if (enc_acc > 6 || enc_acc < -6) {
+        enc_acc = 0;                      // lost track (bounce); resync at the next rest
+    }
     for (int i = 0; i < BTN_N; i++) {
         uint8_t lvl = gpio_get(btn_pin[i]);
         if (lvl != btn_stable[i]) {
@@ -242,9 +255,8 @@ static void ui_task(uint32_t now) {
     }
     if (knob_gain_mode && (int32_t)(now - knob_gain_until) > 0) knob_gain_mode = false;
 
-    int32_t cnt = enc_count;
-    int32_t det = cnt >= 0 ? cnt / ENC_COUNTS_PER_DETENT
-                           : -((-cnt + ENC_COUNTS_PER_DETENT - 1) / ENC_COUNTS_PER_DETENT);
+    int32_t det = enc_steps;
+    if (!btn_stable[BTN_ENC]) last_det = det;      // ignore any turn while the knob is held down
     if (det != last_det) {
         int d = (int)(det - last_det);
         last_det = det;
@@ -361,12 +373,12 @@ static void console_task(uint32_t now) {
         }
         if (now - last_diag >= 500) {
             uint32_t ticks = poll_ticks;
-            cprintf("raw A%d B%d SW%d MUTE%d MODE%d | debounced SW%d MUTE%d MODE%d | enc %ld | "
+            cprintf("raw A%d B%d SW%d MUTE%d MODE%d | debounced SW%d MUTE%d MODE%d | enc %ld (detents %ld) | "
                     "timer %lu Hz | knob %s | mic %s | LED: %s\r\n",
                     gpio_get(PIN_ENC_A), gpio_get(PIN_ENC_B), gpio_get(PIN_ENC_SW),
                     gpio_get(PIN_BTN_MUTE), gpio_get(PIN_BTN_MODE),
                     btn_stable[BTN_ENC], btn_stable[BTN_MUTE], btn_stable[BTN_MODE],
-                    (long)enc_count, (unsigned long)((ticks - last_ticks) * 1000u / (now - last_diag)),
+                    (long)enc_count, (long)enc_steps, (unsigned long)((ticks - last_ticks) * 1000u / (now - last_diag)),
                     knob_gain_mode ? "gain" : "volume", g_actl.mic_mute ? "MUTED" : "live", led_reason);
             last_ticks = ticks;
             last_diag = now;
@@ -487,6 +499,7 @@ int main(void) {
         gpio_disable_pulls(ins[i]);            // external pull-ups on PCB2 (RP2350 E9)
     }
     enc_state = (uint8_t)((gpio_get(PIN_ENC_A) << 1) | gpio_get(PIN_ENC_B));
+    enc_rest = enc_state;                      // the knob sits in a detent at power-up
 
     gpio_init(PIN_XSMT);
     gpio_put(PIN_XSMT, 0);                     // DAC muted until I2S runs
