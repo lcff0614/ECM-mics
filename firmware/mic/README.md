@@ -7,7 +7,7 @@
 | 麦克风 | 2 声道（咪头 A = 左，B = 右），48 kHz / 96 kHz，16 bit 或 24 bit |
 | 耳机 | 2 声道，电脑播放的声音 + 咪头直接监听（零延迟）混合输出 |
 | 录音处理（2.0 起） | 左右自动匹配、低切、频谱降噪、噪声门、自动电平（AGC）+ 限幅，可选单声道 A+B |
-| 网页设置（2.0 起） | Chrome / Edge 打开 <https://lcff0614.github.io/ECM-mics/>，WebUSB 直连，不用装驱动 |
+| 网页设置（2.0 起） | Chrome / Edge 打开 <https://lcff0614.github.io/ECM-mics/docs/>，WebUSB 直连，不用装驱动 |
 | 控制台 | USB 串口，调增益、校准两只咪头、看电平和状态 |
 | 设置保存 | 增益、音量、校准、监听模式、处理设置断电保存 |
 
@@ -59,8 +59,8 @@ MUTE 和 MODE 在**松开时**才生效，所以两个键一起按不会误触�
 
 ## 5. 网页设置（WebUSB）
 
-1. 插上麦克风。Chrome / Edge 会弹出通知“前往 lcff0614.github.io 连接”，点它；或者直接打开
-   <https://lcff0614.github.io/ECM-mics/>。
+1. 插上麦克风。Chrome / Edge 会弹出通知“前往 lcff0614.github.io 连接”（打开的是 /ECM-mics/docs/），点它；或者直接打开
+   <https://lcff0614.github.io/ECM-mics/docs/>。
 2. 第一次点右上角“连接设备”，选 **ECM Desktop Mic**。以后打开页面会自动连上。
 3. 页面上能调：模拟增益、A/B 微调、耳机音量、耳返、静音、自动匹配、低切、输出模式、降噪、噪声门、AGC，
    并实时显示输入/输出电平、底噪、门限状态、AGC 增益、处理延迟和 CPU 占用。

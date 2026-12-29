@@ -31,7 +31,7 @@ enum {
 
 // WebUSB / Microsoft OS 2.0 vendor request codes (also in the BOS descriptor)
 enum { VENDOR_REQUEST_WEBUSB = 1, VENDOR_REQUEST_MICROSOFT = 2 };
-#define WEBUSB_LANDING_URL "lcff0614.github.io/ECM-mics/"
+#define WEBUSB_LANDING_URL "lcff0614.github.io/ECM-mics/docs/"
 
 #define AUDIO_MAX_RATE      96000
 #define AUDIO_N_CHANNELS    2

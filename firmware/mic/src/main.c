@@ -5,7 +5,7 @@
  *   - microphone: 2 channels (capsule A = left, B = right), 48 / 96 kHz, 16 or 24 bit
  *   - headphones: 2 channels from the computer, mixed with zero-latency direct monitor
  *   - capture DSP on core0: A/B auto-match, low-cut, noise reduction, gate, AGC + limiter
- *   - WebUSB configuration page (Chrome / Edge, no driver): lcff0614.github.io/ECM-mics
+ *   - WebUSB configuration page (Chrome / Edge, no driver): lcff0614.github.io/ECM-mics/docs
  *   - USB serial console for settings and diagnostics
  *
  * Controls:
