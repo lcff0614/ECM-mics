@@ -15,7 +15,8 @@ typedef struct {
     dsp_cfg_t dsp;            // capture DSP (v2)
     uint8_t  pad;
     int16_t  match_cdb;       // learned A/B match, 0.01 dB (v2)
-    uint8_t  reserved[6];
+    int8_t   hp_bal_hdb;      // headphone balance, 0.5 dB steps, + = right relatively louder (2.2)
+    uint8_t  reserved[5];
     uint32_t crc;
 } settings_t;
 

@@ -64,6 +64,7 @@ static const param_t params[] = {
     { "trimA",       K_SET, T_I8, &g_set.trim_hdb[0],        -24, 24 },
     { "trimB",       K_SET, T_I8, &g_set.trim_hdb[1],        -24, 24 },
     { "hp",          K_SET, T_I8, &g_set.hp_vol,             0, 63 },
+    { "hp_bal",      K_SET, T_I8, &g_set.hp_bal_hdb,         -40, 40 },
     { "mon",         K_SET, T_I8, &g_set.mon_mode,           0, MON_COUNT - 1 },
     { "mon_level",   K_SET, T_I8, &g_set.mon_level_db,       -40, 12 },
     { "mute",        K_MUTE, T_U8, NULL,                     0, 1 },

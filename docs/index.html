@@ -147,9 +147,10 @@
     <div class="row"><label>胶囊 B 微调</label><input type="range" min="-24" max="24" step="1" data-key="trimB"><output data-out="trimB" data-fmt="half"></output></div>
     <div class="group">
       <div class="row"><label>耳机音量</label><input type="range" min="0" max="63" step="1" data-key="hp"><output data-out="hp" data-fmt="hp"></output></div>
+      <div class="row"><label>耳机左右平衡</label><input type="range" min="-40" max="40" step="1" data-key="hp_bal"><output data-out="hp_bal" data-fmt="bal"></output></div>
       <div class="row segrow"><label>耳返</label><div class="seg" data-key="mon"><button data-v="0">关</button><button data-v="1">立体声</button><button data-v="2">单声道</button></div></div>
       <div class="row"><label>耳返音量</label><input type="range" min="-40" max="12" step="1" data-key="mon_level"><output data-out="mon_level" data-fmt="db"></output></div>
-      <p class="note">耳返是零延迟的原始信号，不经过下面的处理。</p>
+      <p class="note">耳返是零延迟的原始信号，不经过下面的处理。左右平衡只影响耳机（电脑播放和耳返），往哪边拉，就把另一边压低，不会削顶。双击滑块回到中间。</p>
     </div>
   </section>
 
@@ -224,6 +225,7 @@ function fmtVal(fmt, v) {
     case "neg": return "-" + v + " dB";
     case "dbfs": return v + " dBFS";
     case "plus": return "+" + v + " dB";
+    case "bal": return v === 0 ? "居中" : (v > 0 ? "右 +" : "左 +") + (Math.abs(v) / 2).toFixed(1);
   }
   return String(v);
 }
@@ -359,6 +361,10 @@ document.querySelectorAll("input[type=range][data-key]").forEach((el) => {
     timers[k] = setTimeout(() => send(`set ${k} ${el.value}`), 60);
   });
   el.addEventListener("change", () => { clearTimeout(timers[k]); send(`set ${k} ${el.value}`); dragging.delete(k); });
+});
+document.querySelector("[data-key=hp_bal]").addEventListener("dblclick", (e) => {
+  e.target.value = 0; e.target.dispatchEvent(new Event("change"));
+  const o = document.querySelector("[data-out=hp_bal]"); if (o) o.textContent = fmtVal("bal", 0);
 });
 document.querySelectorAll("input[type=checkbox][data-key]").forEach((el) => {
   el.addEventListener("change", () => send(`set ${el.dataset.key} ${el.checked ? 1 : 0}`));

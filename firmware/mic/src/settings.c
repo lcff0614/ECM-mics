@@ -35,6 +35,7 @@ void settings_defaults(void) {
     g_set.mon_level_db = 0;
     dsp_cfg_defaults(&g_set.dsp);
     g_set.match_cdb = 0;
+    g_set.hp_bal_hdb = 0;
 }
 
 bool settings_load(void) {

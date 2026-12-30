@@ -13,6 +13,7 @@
 audio_ctrl_t  g_actl = {
     .play_gain_q16 = { 65536, 65536 },
     .mon_gain_q16 = 65536,
+    .out_gain_q16 = { 65536, 65536 },
     .mon_mode = MON_STEREO,
     .mic_mute = false,
 };
@@ -153,6 +154,8 @@ static void __not_in_flash_func(core1_main)(void) {
             o0 += a;
             o1 += b;
         }
+        o0 = (o0 * g_actl.out_gain_q16[0]) >> 16;   // headphone balance (only ever <= 1.0)
+        o1 = (o1 * g_actl.out_gain_q16[1]) >> 16;
 
         if (pio_sm_get_tx_fifo_level(pio, SM_TX) == 0) g_astat.tx_underruns++;
         while (pio_sm_is_tx_fifo_full(pio, SM_TX)) tight_loop_contents();

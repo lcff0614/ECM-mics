@@ -12,6 +12,7 @@ enum { MON_OFF = 0, MON_STEREO, MON_MONO, MON_COUNT };
 typedef struct {
     volatile int32_t  play_gain_q16[2];   // host playback volume per channel (1.0 = 65536)
     volatile int32_t  mon_gain_q16;       // direct monitor level
+    volatile int32_t  out_gain_q16[2];    // headphone balance, after the mix (1.0 = 65536)
     volatile int      mon_mode;           // MON_*
     volatile bool     mic_mute;           // mutes the USB capture stream (monitor too)
 } audio_ctrl_t;

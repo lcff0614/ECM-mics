@@ -178,6 +178,10 @@ static void apply_monitor(void) {
 
 static void apply_hp(void) {
     if (g_amp_ok) amp_set(g_set.hp_vol, false);
+    // balance: turn the louder side down, never boost (boosting would clip at full-scale playback)
+    float b = g_set.hp_bal_hdb / 2.0f;
+    g_actl.out_gain_q16[0] = b > 0 ? db_to_q16(-b) : 65536;
+    g_actl.out_gain_q16[1] = b < 0 ? db_to_q16(b) : 65536;
 }
 
 static void apply_pga(void) {
@@ -432,6 +436,7 @@ static void print_help(void) {
     cprintf("  [ ]  mic gain -/+ 1 dB         + -  headphone volume\r\n");
     cprintf("  1 2  trim capsule A -/+ 0.5 dB 3 4  trim capsule B -/+ 0.5 dB\r\n");
     cprintf("  m  direct monitor off/stereo/mono   < >  monitor level -/+ 1 dB\r\n");
+    cprintf("  ( )  headphone balance: ( = left louder, ) = right louder, 0.5 dB steps\r\n");
     cprintf("  u  mute mic on/off            d  capture DSP status (settings: web page)\r\n");
     cprintf("  k  live button/knob/LED diagnostics on/off   t  LED colour test\r\n");
     cprintf("  e  live USB event log on/off   E  print the last 256 USB events\r\n");
@@ -460,7 +465,9 @@ static void print_status(void) {
     cprintf("host play vol : master %+.1f, L %+.1f, R %+.1f dB%s\r\n", g_fu.spk_vol[0] / 256.0,
             g_fu.spk_vol[1] / 256.0, g_fu.spk_vol[2] / 256.0,
             (g_fu.spk_mute[0] || g_fu.spk_mute[1] || g_fu.spk_mute[2]) ? " (host mute)" : "");
-    cprintf("headphones    : volume %d/63, direct monitor %s at %+d dB\r\n", g_set.hp_vol,
+    cprintf("headphones    : volume %d/63, balance %s %.1f dB, direct monitor %s at %+d dB\r\n", g_set.hp_vol,
+            g_set.hp_bal_hdb > 0 ? "L down" : g_set.hp_bal_hdb < 0 ? "R down" : "centre",
+            (g_set.hp_bal_hdb < 0 ? -g_set.hp_bal_hdb : g_set.hp_bal_hdb) / 2.0,
             mon_name[g_set.mon_mode], g_set.mon_level_db);
     cprintf("levels        : A %.1f dBFS, B %.1f dBFS (peak, 200 ms)\r\n",
             to_dbfs(lvl_show[0]), to_dbfs(lvl_show[1]));
@@ -560,6 +567,14 @@ static void console_task(uint32_t now) {
             g_set.mon_level_db = (int8_t)(v < -40 ? -40 : v > 12 ? 12 : v);
             apply_monitor();
             cprintf("monitor level %+d dB\r\n", g_set.mon_level_db);
+            break;
+        }
+        case '(': case ')': {
+            int v = g_set.hp_bal_hdb + (c == ')' ? 1 : -1);
+            g_set.hp_bal_hdb = (int8_t)(v < -40 ? -40 : v > 40 ? 40 : v);
+            apply_hp();
+            cprintf("headphone balance %s %.1f dB\r\n", v > 0 ? "right louder, left down" : v < 0 ? "left louder, right down" : "centre",
+                    (v < 0 ? -v : v) / 2.0);
             break;
         }
         case 'e':
